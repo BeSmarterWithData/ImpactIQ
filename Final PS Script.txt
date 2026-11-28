@@ -6,6 +6,7 @@ $global:ConfigFolder   = Join-Path $global:BaseFolderPath "Config"
 
 $baseFolderPath = $global:BaseFolderPath
 $configFolder   = $global:ConfigFolder
+$env:IMPACTIQ_NO_GUI = '0'
 
 # The original one-click ImpactIQ.bat runs this file inline. When the Impact IQ GUI was installed with it, open the GUI instead of
 # running the console flow. The GUI runs this same file as its worker (it sets the selection handler), so this block is skipped

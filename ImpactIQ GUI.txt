@@ -464,15 +464,14 @@ function Set-GuiDetails {
 function Get-GuiRunSummary {
     param([string]$Folder, [int]$Workspaces = 0, [int]$Apps = 0, [int]$Agents = 0, [string]$Date = (Get-Date -Format 'yyyy-MM-dd'))
     $parts = @()
-    if ($Workspaces -gt 0) { $parts += '{0} workspace{1}' -f $Workspaces, $(if ($Workspaces -eq 1) { '' } else { 's' }) }
     $models = @(Get-ChildItem -LiteralPath (Join-Path $Folder "Model Backups\$Date") -Filter '*.bim' -File -ErrorAction SilentlyContinue).Count
-    $reports = @(Get-ChildItem -LiteralPath (Join-Path $Folder "Report Backups\$Date") -File -ErrorAction SilentlyContinue).Count
-    if ($models -gt 0) { $parts += '{0} model{1}' -f $models, $(if ($models -eq 1) { '' } else { 's' }) }
-    if ($reports -gt 0) { $parts += '{0} report{1}' -f $reports, $(if ($reports -eq 1) { '' } else { 's' }) }
-    if ($Apps -gt 0) { $parts += '{0} Fabric app{1}' -f $Apps, $(if ($Apps -eq 1) { '' } else { 's' }) }
-    if ($Agents -gt 0) { $parts += '{0} data agent{1}' -f $Agents, $(if ($Agents -eq 1) { '' } else { 's' }) }
+    $reports = @(Get-ChildItem -LiteralPath (Join-Path $Folder "Report Backups\$Date") -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.pbix', '.rdl' }).Count
+    $parts += '{0} workspace{1}' -f $Workspaces, $(if ($Workspaces -eq 1) { '' } else { 's' })
+    $parts += '{0} model{1}' -f $models, $(if ($models -eq 1) { '' } else { 's' })
+    $parts += '{0} report{1}' -f $reports, $(if ($reports -eq 1) { '' } else { 's' })
+    $parts += '{0} Fabric app{1}' -f $Apps, $(if ($Apps -eq 1) { '' } else { 's' })
+    $parts += '{0} data agent{1}' -f $Agents, $(if ($Agents -eq 1) { '' } else { 's' })
     $saved = "Backups saved to $Folder"
-    if ($parts.Count -eq 0) { return $saved }
     return (($parts -join '  -  ') + "`n" + $saved)
 }
 
@@ -721,8 +720,18 @@ function Open-GovernanceModel {
     catch { Show-LauncherError $_.Exception.Message }
 }
 $controls.OpenLog.Add_Click({
-    $fullText = if ($null -ne $state.FullLog) { $state.FullLog.ToString() } else { '' }
-    Show-GuiTextViewer -Title 'Run detail' -Subtitle 'Everything the PowerShell run printed, from the start of this session.' -Text $fullText -Empty 'Nothing has been recorded yet.'
+    # Prefer the script's full log (progress plus warnings/errors in order); fall back to the live output captured in memory.
+    $fullText = ''
+    $fullLogPath = if ($state.Folder) { Join-Path $state.Folder 'Config\Full Log.txt' } else { $null }
+    try {
+        if ($fullLogPath -and (Test-Path -LiteralPath $fullLogPath -PathType Leaf)) {
+            $fullStream = [IO.File]::Open($fullLogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try { $fullText = (New-Object IO.StreamReader($fullStream, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fullStream.Dispose() }
+        }
+    }
+    catch { $fullText = '' }
+    if (-not $fullText -and $null -ne $state.FullLog) { $fullText = $state.FullLog.ToString() }
+    Show-GuiTextViewer -Title 'Run detail' -Subtitle 'Every step of the latest run with its warnings and errors in order, so you can see which item an error belongs to. Replaced each run.' -Text $fullText -Empty 'Nothing has been recorded yet.'
 })
 
 # Read-only window for the run's full output or the error log; nothing extra is saved to disk for it.

@@ -70,6 +70,24 @@ function Write-ImpactIQDiagnostic {
     )
 
     $script:ImpactIQDiagnostics.Writer.WriteLine(('[{0:O}] [{1}] {2}' -f [DateTime]::UtcNow, $Level, $Message))
+    Write-ImpactIQFullLog -Level $Level -Message $Message
+}
+
+# The full log holds every progress line plus the warnings and errors, in order, so an error can be tied to the item being processed.
+function Write-ImpactIQFullLog {
+    param(
+        [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO',
+        [AllowEmptyString()][string]$Message
+    )
+
+    $writer = $script:ImpactIQDiagnostics.FullWriter
+    if (-not $writer) { return }
+    try {
+        foreach ($line in ($Message -split '\r?\n')) {
+            if ($line -ne '') { $writer.WriteLine(('[{0:O}] [{1}] {2}' -f [DateTime]::UtcNow, $Level, $line)) }
+        }
+    }
+    catch { $script:ImpactIQDiagnostics.FullWriter = $null }
 }
 
 function Get-ImpactIQDiagnosticLevel {
@@ -113,6 +131,7 @@ function Write-ImpactIQRunRecord {
             Write-ImpactIQDiagnostic -Level $level -Message $text
         }
         elseif (-not $DiscardOutput) {
+            Write-ImpactIQFullLog -Level INFO -Message $text
             if ($data -is [Management.Automation.HostInformationMessage]) {
                 $parameters = @{ Object = $data.Message; NoNewline = $data.NoNewLine }
                 if ($null -ne $data.ForegroundColor) { $parameters.ForegroundColor = $data.ForegroundColor }
@@ -132,7 +151,10 @@ function Write-ImpactIQRunRecord {
             return
         }
     }
-    if (-not $DiscardOutput) { Write-Output -NoEnumerate $Record }
+    if (-not $DiscardOutput) {
+        if ($Record -is [string]) { Write-ImpactIQFullLog -Level INFO -Message $Record }
+        Write-Output -NoEnumerate $Record
+    }
 }
 
 function Write-ImpactIQContinuingError {
@@ -164,11 +186,15 @@ function Invoke-ImpactIQLoggedRun {
             if ($script:ImpactIQDiagnostics -and $script:ImpactIQDiagnostics.Writer) {
                 $script:ImpactIQDiagnostics.Writer.Dispose()
             }
+            if ($script:ImpactIQDiagnostics -and $script:ImpactIQDiagnostics.FullWriter) {
+                try { $script:ImpactIQDiagnostics.FullWriter.Dispose() } catch { }
+            }
             if ($StartSession) { $script:ImpactIQLogsStarted = @{} }
             $script:ImpactIQRunFailed = $false
             $script:ImpactIQLogUnavailable = $false
             $script:ImpactIQDiagnostics = @{
                 Writer = $null
+                FullWriter = $null
                 LogPath = $ImpactIQLogPath
                 SessionOpen = $true
                 SeenExceptions = [Collections.Generic.HashSet[Exception]]::new()
@@ -186,6 +212,12 @@ function Invoke-ImpactIQLoggedRun {
             $script:ImpactIQDiagnostics.Writer = [IO.StreamWriter]::new($ImpactIQLogPath, $impactIQAppendLog, [Text.UTF8Encoding]::new($false))
             $script:ImpactIQLogsStarted[$ImpactIQLogPath] = $true
             $script:ImpactIQDiagnostics.Writer.AutoFlush = $true
+            try {
+                $impactIQFullLogPath = Join-Path (Split-Path -Path $ImpactIQLogPath -Parent) 'Full Log.txt'
+                $script:ImpactIQDiagnostics.FullWriter = [IO.StreamWriter]::new($impactIQFullLogPath, $impactIQAppendLog, [Text.UTF8Encoding]::new($false))
+                $script:ImpactIQDiagnostics.FullWriter.AutoFlush = $true
+            }
+            catch { $script:ImpactIQDiagnostics.FullWriter = $null }
             Write-ImpactIQDiagnostic -Level INFO -Message 'ImpactIQ run started.'
         }
         $ErrorActionPreference = 'SilentlyContinue'
@@ -224,6 +256,10 @@ function Invoke-ImpactIQLoggedRun {
             try { $script:ImpactIQDiagnostics.Writer.Dispose() }
             catch [IO.IOException] { $script:ImpactIQRunFailed = $true; $script:ImpactIQLogUnavailable = $true }
             finally { $script:ImpactIQDiagnostics.Writer = $null }
+            if ($script:ImpactIQDiagnostics.FullWriter) {
+                try { $script:ImpactIQDiagnostics.FullWriter.Dispose() } catch { }
+                $script:ImpactIQDiagnostics.FullWriter = $null
+            }
         }
         $ErrorActionPreference = $impactIQPreviousErrorPreference
         $WarningPreference = $impactIQPreviousWarningPreference

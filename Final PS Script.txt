@@ -84,10 +84,23 @@ function Write-ImpactIQFullLog {
     if (-not $writer) { return }
     try {
         foreach ($line in ($Message -split '\r?\n')) {
-            if ($line -ne '') { $writer.WriteLine(('[{0:O}] [{1}] {2}' -f [DateTime]::UtcNow, $Level, $line)) }
+            if ($line -eq '') { continue }
+            # Lines that already carry a [INFO]/[WARN]/[ERROR]/[STEP] tag are written exactly as the console shows them.
+            $tag = if ($line -match '^\[(?:INFO|WARN|ERROR|STEP)\]') { '' } else { "[$Level] " }
+            $writer.WriteLine(('[{0:O}] {1}{2}' -f [DateTime]::UtcNow, $tag, $line))
         }
     }
     catch { $script:ImpactIQDiagnostics.FullWriter = $null }
+}
+
+# Errors raised with the action's error preference at SilentlyContinue never reach the output stream; log the new ones as soon as the next output appears so they stay next to the item that caused them.
+function Write-ImpactIQPendingError {
+    $pending = [Collections.Generic.List[object]]::new()
+    foreach ($errorRecord in @($global:Error)) {
+        if ($script:ImpactIQDiagnostics.SeenExceptions.Contains($errorRecord.Exception)) { break }
+        $pending.Add($errorRecord)
+    }
+    for ($index = $pending.Count - 1; $index -ge 0; $index--) { Write-ImpactIQRunRecord -Record $pending[$index] }
 }
 
 function Get-ImpactIQDiagnosticLevel {
@@ -153,6 +166,7 @@ function Write-ImpactIQRunRecord {
     }
     if (-not $DiscardOutput) {
         if ($Record -is [string]) { Write-ImpactIQFullLog -Level INFO -Message $Record }
+        elseif ($null -ne $Record) { Write-ImpactIQFullLog -Level INFO -Message ((Out-String -InputObject $Record -Width 200).TrimEnd()) }
         Write-Output -NoEnumerate $Record
     }
 }
@@ -223,7 +237,7 @@ function Invoke-ImpactIQLoggedRun {
         $ErrorActionPreference = 'SilentlyContinue'
         $WarningPreference = 'Continue'
         try {
-            . $ImpactIQAction 2>&1 3>&1 6>&1 | ForEach-Object { Write-ImpactIQRunRecord -Record $_ }
+            . $ImpactIQAction 2>&1 3>&1 6>&1 | ForEach-Object { Write-ImpactIQPendingError; Write-ImpactIQRunRecord -Record $_ }
         }
         catch {
             $script:ImpactIQRunFailed = $true

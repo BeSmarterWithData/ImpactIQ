@@ -16,6 +16,9 @@
 - All computer requirements are at the user level and do not require admin privileges.
 - There are ZERO pre-reqs. The one-click solution stays updated with the latest features.
   
+<p align="center">
+<img width="972" height="852" alt="image" src="https://github.com/user-attachments/assets/ec7ca2fd-06c9-4463-92be-dbef48aff258" />
+</p>
 *Have specific Reports and/or Models downloaded you want to analyze? Don't have direct access to the Workspace but have the PBIX? Check out Impact IQ's local edition here: https://github.com/BeSmarterWithData/ImpactIQ-Local*
 
 

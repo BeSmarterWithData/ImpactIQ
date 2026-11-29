@@ -3,7 +3,7 @@ setlocal enableextensions
 title Impact IQ
 REM ======= Config =======
 set "REPO_OWNER=BeSmarterWithData"
-set "REPO_NAME=ImpactIQs"
+set "REPO_NAME=ImpactIQ"
 set "BRANCH=main"
 set "ZIP_URL=https://github.com/%REPO_OWNER%/%REPO_NAME%/archive/refs/heads/%BRANCH%.zip"
 REM Install to C:\ - use absolute path

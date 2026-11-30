@@ -15,3 +15,12 @@ Config/Error Log.txt
 # Local test scripts and sample output
 Tests/
 Output/
+
+# Local Fabric App extraction tools and GUI
+/Config/Export Fabric App DAX.ps1
+/Config/Extract Fabric App DAX.cjs
+/Config/Fabric App DAX Extraction.md
+/Config/Fabric App DAX PowerShell.txt
+/Config/Fabric App DAX.ps1
+/Config/Fabric App DAX.txt
+/Config/Fabric App Query Extraction Handoff.md

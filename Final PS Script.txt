@@ -14,7 +14,11 @@ $env:IMPACTIQ_NO_GUI = '0'
 # Once the GUI window is up, the batch file that started this script is closed (its console disappears and it no longer opens the
 # governance template, which the GUI offers itself). A plain PowerShell console (for example, the script pasted into it) is closed
 # too. Other hosts, such as the PowerShell ISE, wait for the GUI instead.
-$impactIQGuiPath = Join-Path $global:ConfigFolder 'ImpactIQ GUI.txt'
+$impactIQGuiPath = if (Test-Path -LiteralPath (Join-Path $global:ConfigFolder 'ImpactIQ GUI.txt') -PathType Leaf) {
+    Join-Path $global:ConfigFolder 'ImpactIQ GUI.txt'
+} else {
+    Join-Path $global:ConfigFolder 'ImpactIQ GUI.ps1'
+}
 if (-not $global:ImpactIQSelectionHandler -and $env:IMPACTIQ_NO_GUI -ne '1' -and
     (Test-Path -LiteralPath $impactIQGuiPath -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $global:ConfigFolder 'Run ImpactIQ GUI.txt') -PathType Leaf)) {

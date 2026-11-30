@@ -522,6 +522,17 @@ function Get-BackupFolder {
     return $folder
 }
 
+function Get-GuiScriptPath {
+    param([string]$Root)
+    $textPath = Join-Path $Root 'Final PS Script.txt'
+    $powershellPath = Join-Path $Root 'Final PS Script.ps1'
+    if (-not (Test-Path -LiteralPath $textPath -PathType Leaf) -and
+        (Test-Path -LiteralPath $powershellPath -PathType Leaf)) {
+        return $powershellPath
+    }
+    return $textPath
+}
+
 function ConvertTo-LauncherLiteral {
     param([string]$Value)
     return "'" + $Value.Replace("'", "''") + "'"
@@ -829,7 +840,7 @@ $controls.DoneRunAgain.Add_Click({
 $controls.Run.Add_Click({
     try {
         $state.Folder = Get-BackupFolder
-        $scriptPath = Join-Path $LauncherRoot 'Final PS Script.txt'
+        $scriptPath = Get-GuiScriptPath -Root $LauncherRoot
         $workerPath = Join-Path $LauncherRoot 'Config\Run ImpactIQ GUI.txt'
         foreach ($path in @($scriptPath, $workerPath)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file is missing: $path" }
@@ -1102,7 +1113,7 @@ $savedSettings = Read-GuiSettings
 if ($savedSettings -and $savedSettings.BackupFolder -and [IO.Path]::IsPathRooted([string]$savedSettings.BackupFolder)) {
     $controls.Folder.Text = [string]$savedSettings.BackupFolder
 }
-$installedScript = Join-Path $LauncherRoot 'Final PS Script.txt'
+$installedScript = Get-GuiScriptPath -Root $LauncherRoot
 $controls.Footer.Text = if (Test-Path -LiteralPath $installedScript -PathType Leaf) {
     'Impact IQ  -  files updated ' + (Get-Item -LiteralPath $installedScript).LastWriteTime.ToString('MMM d, yyyy')
 } else { 'Impact IQ' }

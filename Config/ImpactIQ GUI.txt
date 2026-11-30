@@ -523,9 +523,9 @@ function Get-BackupFolder {
 }
 
 function Get-GuiScriptPath {
-    param([string]$Root)
-    $textPath = Join-Path $Root 'Final PS Script.txt'
-    $powershellPath = Join-Path $Root 'Final PS Script.ps1'
+    param([string]$Root, [string]$Name = 'Final PS Script')
+    $textPath = Join-Path $Root ($Name + '.txt')
+    $powershellPath = Join-Path $Root ($Name + '.ps1')
     if (-not (Test-Path -LiteralPath $textPath -PathType Leaf) -and
         (Test-Path -LiteralPath $powershellPath -PathType Leaf)) {
         return $powershellPath
@@ -841,7 +841,7 @@ $controls.Run.Add_Click({
     try {
         $state.Folder = Get-BackupFolder
         $scriptPath = Get-GuiScriptPath -Root $LauncherRoot
-        $workerPath = Join-Path $LauncherRoot 'Config\Run ImpactIQ GUI.txt'
+        $workerPath = Get-GuiScriptPath -Root $LauncherRoot -Name 'Config\Run ImpactIQ GUI'
         foreach ($path in @($scriptPath, $workerPath)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file is missing: $path" }
         }

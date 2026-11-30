@@ -19,9 +19,14 @@ $impactIQGuiPath = if (Test-Path -LiteralPath (Join-Path $global:ConfigFolder 'I
 } else {
     Join-Path $global:ConfigFolder 'ImpactIQ GUI.ps1'
 }
+$impactIQGuiWorkerPath = if (Test-Path -LiteralPath (Join-Path $global:ConfigFolder 'Run ImpactIQ GUI.txt') -PathType Leaf) {
+    Join-Path $global:ConfigFolder 'Run ImpactIQ GUI.txt'
+} else {
+    Join-Path $global:ConfigFolder 'Run ImpactIQ GUI.ps1'
+}
 if (-not $global:ImpactIQSelectionHandler -and $env:IMPACTIQ_NO_GUI -ne '1' -and
     (Test-Path -LiteralPath $impactIQGuiPath -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $global:ConfigFolder 'Run ImpactIQ GUI.txt') -PathType Leaf)) {
+    (Test-Path -LiteralPath $impactIQGuiWorkerPath -PathType Leaf)) {
     $impactIQGuiStarted = $false
     $impactIQReadyFile = Join-Path ([IO.Path]::GetTempPath()) ('ImpactIQ-gui-ready-' + [guid]::NewGuid().ToString('N'))
     try {

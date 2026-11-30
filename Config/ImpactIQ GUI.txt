@@ -36,7 +36,7 @@ public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint d
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Impact IQ" Width="1000" Height="780" MinWidth="800" MinHeight="700"
+        Title="Impact IQ" Width="868" Height="768" MinWidth="800" MinHeight="700"
         WindowStartupLocation="CenterScreen" Background="#101827" Foreground="#E7EEF8"
         FontFamily="Segoe UI">
   <Window.Resources>

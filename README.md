@@ -102,7 +102,7 @@ Choose a different backup location in Impact IQ before starting your analysis.
 > **Start Your Analysis**: Choose your backup location and select **Start analysis**.
 > - Follow the Microsoft sign-in prompts and choose your cloud environment (Public is the default).
 > - Choose full workspaces or specific reports, models, Data Agents, or Fabric Apps.
-> - Follow the progress on screen; use **Show details** or **View run detail** for more information.
+> - Follow live progress with details shown by default; use **Hide details** for a simpler view or **View run detail** to review the full output.
 
 #### ✅ Step 4: Open the Power BI File  
 > Select **Open Governance Report / Model** when finished, or open `Power BI Governance Model.pbit` in your chosen backup folder.

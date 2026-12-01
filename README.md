@@ -11,7 +11,7 @@
 
 ➡️ [**Download Impact IQ - One-Click Update & Run Tool**](https://github.com/BeSmarterWithData/ImpactIQ/releases/download/v2.0/ImpactIQ.bat)
 
-### This all-in-one solution is designed to be ran by ANYONE. 
+### This all-in-one solution is designed to be run by ANYONE.
 - Everything within the script is limited to your access within the Power BI and/or Fabric environment.
 - All computer requirements are at the user level and do not require admin privileges.
 - There are ZERO pre-reqs. The one-click solution stays updated with the latest features.
@@ -22,27 +22,31 @@
 *Have specific Reports and/or Models downloaded you want to analyze? Don't have direct access to the Workspace but have the PBIX? Check out Impact IQ's local edition here: https://github.com/BeSmarterWithData/ImpactIQ-Local*
 
 
-**Other Versons:** *[Tenant Admin Edition](https://github.com/BeSmarterWithData/ImpactIQ-TenantAdmin), [Semantic Link Labs Edition](https://github.com/BeSmarterWithData/ImpactIQ-SemanticLinkLabs), [Service Principal Edition](https://github.com/BeSmarterWithData/ImpactIQ-ServicePrincipal)*
+**Other Versions:** *[Tenant Admin Edition](https://github.com/BeSmarterWithData/ImpactIQ-TenantAdmin), [Semantic Link Labs Edition](https://github.com/BeSmarterWithData/ImpactIQ-SemanticLinkLabs), [Service Principal Edition](https://github.com/BeSmarterWithData/ImpactIQ-ServicePrincipal)*
 
 ## What It Does
-This provides a quick and automated way to identify where and how specific fields, measures, and tables are used across Power BI reports in all workspaces down to the visual level. It also backs up and breaks down the details of your models, reports, and dataflows for easy review, giving you an all-in-one **Power BI & Fabric Governance** solution.
+This provides a quick and automated way to identify where and how specific fields, measures, and tables are used across Power BI reports down to the visual level. Explore Fabric App queries and Data Agent connections alongside your models, reports, and dataflows, giving you an all-in-one **Power BI & Fabric Governance** solution.
 
 ### Key Features:
 - **Impact Analysis**: Fully understand the downstream impact of data model changes with visual-level lineage, ensuring you don’t accidentally break visuals or dashboards—even when multiple reports connect to a model in a different workspace.
 - **Used and Unused Objects**: Identify which tables, columns, and measures are actively used and where. Equally as important, see what isn't used and can be safely removed from your model to save space and complexity.
-- **Comprehensive Environment Overview**: Gain a clear, detailed view of your entire Power BI environment, including complete breakdowns of your models, reports, and dataflows and their dependencies. 
-- **Backup Solution**: Automatically backs up every model, report, and dataflow for safekeeping.
-- **User-Friendly Output**: the final output is presented in a Power BI Report & Model, making everything easy to explore, analyze, and share with your team.
+- **Comprehensive Environment Overview**: Gain a clear view of your accessible Power BI and Fabric content, including models, reports, dataflows, Data Agents, Fabric Apps, connections, and gateways.
+- **Backup Solution**: Automatically backs up supported models, reports, dataflows, and Fabric App definitions within your selected scope and permissions, keeping them organized for easy review.
+- **Guided Experience**: Choose what to analyze, pick your backup location, and follow live progress in one window. Start with full workspaces or focus on specific reports, models, Data Agents, or Fabric Apps.
+- **User-Friendly Output**: Explore the results in a Power BI Report & Model, with supporting Excel workbooks for a closer look. Review dependencies, investigate changes, and share findings with your team.
 
 ---
 
 #### ✨ Recently Added Features
 
-- **Fabric App Model Usage** → Fabric Apps open up new possibilities for reporting on semantic models. You can now explore the queries behind each app and see exactly which model objects it uses.
+- **New Guided Desktop Experience** → Choose your backup location, sign in, and select what to analyze in one window. Follow live progress, view run details, and open your results when finished.
+- **Data Agent Inventory** → See your Fabric Data Agents, their AI instructions, and connected sources in one place. Select specific agents to review alongside their connected semantic models.
+- **Fabric App Model Usage & Backups** → Explore captured app queries and their model dependencies, with saved app definitions for safekeeping. Select specific apps and their connected models for a focused review.
+- **Connections & Gateways** → Get a clearer picture of how your environment connects to data, with an inventory of accessible Fabric connections, gateways, and the connections used by individual items.
 - **Run Against Specific Models** → Instead of scanning full workspaces, you can now select individual Models to run against. A popup lets you choose exactly which models to process - **Any connected reports across all workspaces you have access to are included automatically.**
 - **Run Against Specific Reports** → You can now select individual reports to run against. A popup lets you choose exactly which reports to process - connected models are included automatically.
 - **Sovereign Cloud Support** → Now supports Power BI in Government and International clouds! Choose from Public (default), Germany, USGov, China, USGovHigh, or USGovMil environments at script start.
-- **Workspace Selector** → Only want to run this against 1, 2, 10 workspaces? Now a popup will allow you to choose which workspaces you run this against. Select All will still run against eveyrthing and a built-in timer ensures no selection will run against everything.
+- **Workspace Selector** → Only want to run this against 1, 2, or 10 workspaces? Search and select the workspaces you want to review, or use Select All for a broader view of your accessible environment.
 - **Unused Model Objects** → Identify model fields/measures not used in any visuals, measures, calculated columns, or relationships.  
 - **Broken Visuals (with Page Links)** → See all broken visuals/filters and jump directly to the impacted report page.  
 - **Report-Level Measures Inventory** → Surface report-only measures with full DAX and usage details.
@@ -63,15 +67,18 @@ Always up-to-date and the easiest way to get started.
 This automatically:  
 1. Pulls the latest repo from GitHub
 2. Places it into `C:\Power BI Backups`
-3. Runs the **Final PS Script**  
-4. Opens the **Power BI Governance Model** at the end  
+3. Opens **Impact IQ** so you can choose your backup location and start analysis
+4. Guides you through sign-in and selecting workspaces, reports, models, Data Agents, or Fabric Apps
+5. Lets you open the **Power BI Governance Model** and your backup folder when finished
 
 > 💡 **Tip:** Once downloaded, simply re-run this locally anytime to keep your **backups** and **governance details up-to-date** *and* take advantage of the **newest features**.  
 
 > ⚠️ If security policies block the batch file, follow the manual steps below instead.
 
 
-📂 **All backups and the final Power BI Governance Model will be saved to:** `C:\Power BI Backups`
+📂 **Default install and backup location:** `C:\Power BI Backups`
+
+Choose a different backup location in Impact IQ before starting your analysis.
 
 
 ---
@@ -88,14 +95,17 @@ This automatically:
 > Open PowerShell and run the Final PS Script. You can:  
 > - Copy/paste the full script, or  
 > - Rename `Final PS Script.txt` → `Final PS Script.ps1` and run directly  
+> - The GUI also supports the renamed `.ps1` file when `Final PS Script.txt` is absent; if both exist, it uses `.txt`.
+> - Keep `ImpactIQ GUI.txt` (or rename it to `ImpactIQ GUI.ps1`) in the `Config` folder; the main script opens it automatically, preferring `.txt` when both exist.
+> - The required worker, `Config\Run ImpactIQ GUI.txt`, can also be renamed to `Run ImpactIQ GUI.ps1`; `.txt` takes priority when both exist.
 > 
-> **Environment Selection**: When prompted, choose your Power BI environment:
-> - Press **Enter** for Public cloud (default)
-> - Or choose: `Germany`, `USGov`, `China`, `USGovHigh`, or `USGovMil` for sovereign clouds.
-> - If no selection is made after 120 seconds, it will continue with the default of Public.
+> **Start Your Analysis**: Choose your backup location and select **Start analysis**.
+> - Follow the Microsoft sign-in prompts and choose your cloud environment (Public is the default).
+> - Choose full workspaces or specific reports, models, Data Agents, or Fabric Apps.
+> - Follow the progress on screen; use **Show details** or **View run detail** for more information.
 
 #### ✅ Step 4: Open the Power BI File  
-> Open: `Power BI Governance Model.pbit`  
+> Select **Open Governance Report / Model** when finished, or open `Power BI Governance Model.pbit` in your chosen backup folder.
 > → Let it refresh, then save as `.pbix`  
 
 ---
@@ -123,6 +133,9 @@ This automatically:
 > - **USGovMil** - Azure Government (DoD)
 > 
 > When you run the script, you'll be prompted to select your environment (or default to Public after 120 seconds). The script automatically uses the correct API endpoints for all Power BI, Fabric, and XMLA connections.
+
+> 🧩 **Fabric App Coverage**
+> Fabric App query extraction is currently available in Public cloud only. It reviews queries found in the app's saved scripts, not every query an app might build while running. Missing usage is not proof that a model object is safe to remove.
 
 > ⚙️ *PowerShell may prompt to install required modules.*  
 > No admin access is needed — they install at the user level.
@@ -216,10 +229,25 @@ This automatically:
 - Works for anyone who runs the script and has at least 1 model and report. Dataflow not required.
 - Public example (limited due to no filter pane): https://app.powerbi.com/view?r=eyJrIjoiNmMxYWQ2ZTItZDM4ZS00MGM1LTlhMDQtN2I1OTMwMzI0OTg2IiwidCI6ImUyY2Y4N2QyLTYxMjktNGExYS1iZTczLTEzOGQyY2Y5OGJlMiJ9
 
+### 11. Fabric Data Agent Inventory
+- Review your Data Agents, their descriptions, AI instructions, and connected data sources.
+- See source-level instructions and connections to semantic models, lakehouses, warehouses, and other supported sources.
+- Exports the details into an Excel workbook. Choose specific agents to include their connected semantic models without scanning reports.
+
+### 12. Fabric App Backup and Model Usage
+- Saves accessible Fabric App definitions in organized, dated backup folders.
+- Explore captured app queries, connected semantic models, and the model objects referenced by those queries in Excel.
+- Choose specific apps and their connected models for a focused review. Query extraction is currently available in Public cloud only.
+
+### 13. Fabric Connections and Gateways
+- Review accessible Fabric connections and gateways alongside your workspace inventory.
+- See which connections individual Fabric items use to better understand how content reaches its data sources.
+- Exports the details into the environment Excel workbook, subject to your access permissions.
+
 ## Special Notes
-- The script has a built-in timer to ensure the API bearer token does not expire. It is defaulted to require logging in every 55 minutes. This is only applicable if you have a large number of reports and models (150+)
-- This defaults to looping across all workspaces. If you only want to run this for a specific workspace, you can enter a workspace ID within the quotation marks in $reportSpecificWorkspaceId and/or $modelSpecificWorkspaceId (these are in the first 20 lines of the script)
-- For the best user experience, the final Power BI Govervance Model output is **from the perspective of the Report**. This means that when looking at a Workspace where Reports have the Model sitting in a different Workspace (i.e. multiple reports connected to a model in a different workspace), the Model detail will still be viewable. This ensures you get a comprehensive view of any report. This does not work both ways - when viewing a Workspace with only Models and no Reports, it will only show the Model detail since there are no Reports within that Workspace. If you do not want this perspective and prefer that Model detail only show in the Workspaces they are in, then set the All-Pages filter "Model in Workspace Flag" to TRUE.
+- Follow any additional Microsoft sign-in prompts during longer runs. Use **View run detail** to review progress or investigate items that need attention.
+- Use the on-screen selectors to limit your analysis to the workspaces or individual items you need. Data Agent and Fabric App modes include their connected semantic models, without scanning reports.
+- For the best user experience, the final Power BI Governance Model output is **from the perspective of the Report**. This means that when looking at a Workspace where Reports have the Model sitting in a different Workspace (i.e. multiple reports connected to a model in a different workspace), the Model detail will still be viewable. This ensures you get a comprehensive view of any report. This does not work both ways - when viewing a Workspace with only Models and no Reports, it will only show the Model detail since there are no Reports within that Workspace. If you do not want this perspective and prefer that Model detail only show in the Workspaces they are in, then set the All-Pages filter "Model in Workspace Flag" to TRUE.
 - For backing up Reports & extracting the metadata, this mirrors what you can do at powerbi.com. This means that if you cannot download the report online, then the script will also not be able to download it. For Models, this works differently and if it's within a Premium, PPU, or Fabric capacity, even XMLA-only models can be backed up and extracted by leveraging the XMLA endpoint connection.
 
 ## Screenshots of Final Output

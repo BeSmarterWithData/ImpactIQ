@@ -79,6 +79,7 @@ This automatically:
 📂 **Default install and backup location:** `C:\Power BI Backups`
 
 Choose a different backup location in Impact IQ before starting your analysis.
+When analysis starts, Impact IQ also updates the governance template in that folder to read from your selected location automatically.
 
 
 ---

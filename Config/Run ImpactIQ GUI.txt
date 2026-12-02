@@ -117,6 +117,69 @@ function Invoke-GuiSelection {
     }
 }
 
+function Set-GuiTemplateFolder {
+    param([string]$Source, [string]$Destination, [string]$Folder)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $temporaryPath = $Destination + '.' + [guid]::NewGuid().ToString('N') + '.zip'
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($Source)
+        try {
+            $entry = $archive.GetEntry('DataModelSchema')
+            if ($null -eq $entry) { throw 'The governance template is missing DataModelSchema.' }
+            # PBIT schemas are UTF-16 LE without a BOM.
+            $reader = New-Object IO.StreamReader($entry.Open(), [Text.Encoding]::Unicode)
+            try { $schema = $reader.ReadToEnd() }
+            finally { $reader.Dispose() }
+            $model = $schema | ConvertFrom-Json
+            $baseDirectory = @($model.model.expressions | Where-Object { $_.name -eq 'Base Directory' })
+            if ($baseDirectory.Count -ne 1) { throw 'The governance template must contain one Base Directory expression.' }
+            $expression = $baseDirectory[0].expression -join "`n"
+            $pathMatch = [regex]::Match($expression, 'else\s+"(?<Path>(?:[^"]|"")*)"')
+            if (-not $pathMatch.Success -or [string]::IsNullOrWhiteSpace($pathMatch.Groups['Path'].Value)) {
+                throw 'The governance template Base Directory expression has no local folder.'
+            }
+            $oldFolder = $pathMatch.Groups['Path'].Value
+            $newFolder = [IO.Path]::GetFullPath($Folder).TrimEnd('\')
+            if ($newFolder -match '^[A-Za-z]:$') { $newFolder += '\' }
+            # Escape the M string first, then its enclosing JSON string, including the quotes.
+            $oldLiteral = ('"' + $oldFolder + '"' | ConvertTo-Json -Compress)
+            $newLiteral = ('"' + $newFolder.Replace('"', '""') + '"' | ConvertTo-Json -Compress)
+            $oldLiteral = $oldLiteral.Substring(1, $oldLiteral.Length - 2)
+            $newLiteral = $newLiteral.Substring(1, $newLiteral.Length - 2)
+            if (-not $schema.Contains($oldLiteral)) { throw 'The governance template local folder could not be located in DataModelSchema.' }
+            $schema = $schema.Replace($oldLiteral, $newLiteral)
+            $null = $schema | ConvertFrom-Json
+            # Rebuild instead of ZIP Update: .NET Framework can corrupt unchanged empty entries in Update mode.
+            $output = [IO.Compression.ZipFile]::Open($temporaryPath, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($sourceEntry in $archive.Entries) {
+                    $destinationEntry = $output.CreateEntry($sourceEntry.FullName)
+                    $destinationEntry.LastWriteTime = $sourceEntry.LastWriteTime
+                    $stream = $destinationEntry.Open()
+                    try {
+                        if ($sourceEntry.FullName -eq 'DataModelSchema') {
+                            $bytes = [Text.Encoding]::Unicode.GetBytes($schema)
+                            $stream.Write($bytes, 0, $bytes.Length)
+                        }
+                        else {
+                            $inputStream = $sourceEntry.Open()
+                            try { $inputStream.CopyTo($stream) }
+                            finally { $inputStream.Dispose() }
+                        }
+                    }
+                    finally { $stream.Dispose() }
+                }
+            }
+            finally { $output.Dispose() }
+        }
+        finally { $archive.Dispose() }
+        Move-Item -LiteralPath $temporaryPath -Destination $Destination -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force }
+    }
+}
+
 try {
     $logWriter = New-Object IO.StreamWriter($LogPath, $false, (New-Object Text.UTF8Encoding $false))
     $logWriter.AutoFlush = $true
@@ -150,9 +213,7 @@ try {
     if (-not (Test-Path -LiteralPath $templateSource -PathType Leaf)) {
         throw "The governance template is missing: $templateSource"
     }
-    if ([IO.Path]::GetFullPath($templateSource) -ne [IO.Path]::GetFullPath($templateDestination)) {
-        Copy-Item -LiteralPath $templateSource -Destination $templateDestination -Force
-    }
+    Set-GuiTemplateFolder -Source $templateSource -Destination $templateDestination -Folder $BaseFolderPath
     # The main script reads these globals, so it still pastes and runs standalone.
     $global:ImpactIQBaseFolderPath = $BaseFolderPath
     if ($BridgePath) {

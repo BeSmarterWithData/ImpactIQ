@@ -136,7 +136,8 @@ When analysis starts, Impact IQ also updates the governance template in that fol
 > When you run the script, you'll be prompted to select your environment (or default to Public after 120 seconds). The script automatically uses the correct API endpoints for all Power BI, Fabric, and XMLA connections.
 
 > 🧩 **Fabric App Coverage**
-> Fabric App query extraction is currently available in Public cloud only. It reviews queries found in the app's saved scripts, not every query an app might build while running. Missing usage is not proof that a model object is safe to remove.
+> Fabric App discovery and backups use the selected cloud environment's API endpoints. Query extraction runs locally against the app's saved scripts in every environment; availability still depends on the service and your permissions. It does not capture every query an app might build while running. Missing usage is not proof that a model object is safe to remove.
+> If no Fabric Apps are in scope, query extraction and dependency analysis are skipped; empty Excel sheets with the expected headers are still exported for the governance report.
 
 > ⚙️ *PowerShell may prompt to install required modules.*  
 > No admin access is needed — they install at the user level.
@@ -238,7 +239,7 @@ When analysis starts, Impact IQ also updates the governance template in that fol
 ### 12. Fabric App Backup and Model Usage
 - Saves accessible Fabric App definitions in organized, dated backup folders.
 - Explore captured app queries, connected semantic models, and the model objects referenced by those queries in Excel.
-- Choose specific apps and their connected models for a focused review. Query extraction is currently available in Public cloud only.
+- Choose specific apps and their connected models for a focused review. API requests use your selected cloud environment, and saved app scripts are parsed locally.
 
 ### 13. Fabric Connections and Gateways
 - Review accessible Fabric connections and gateways alongside your workspace inventory.

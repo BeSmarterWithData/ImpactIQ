@@ -2332,14 +2332,14 @@ function Get-FabricItemDefinition {
             $operationUrl = [string]($response.Headers['Location'] | Select-Object -First 1)
             if (-not $operationUrl) { throw "Definition operation did not return a Location header." }
             $operationUri = [uri]::new($DefinitionUrl, $operationUrl)
-            $regionalLocation = $fabricOrigin -ieq 'https://api.fabric.microsoft.com' -and
-                $operationUri.DnsSafeHost.EndsWith('.analysis.windows.net', [StringComparison]::OrdinalIgnoreCase)
+            $regionalSuffix = '.' + ([uri]$global:PowerBIEndpoints.ResourceUrl).DnsSafeHost
+            $regionalLocation = $operationUri.DnsSafeHost.EndsWith($regionalSuffix, [StringComparison]::OrdinalIgnoreCase)
             if ($operationUri.Scheme -ne 'https' -or $operationUri.Port -ne 443 -or $operationUri.UserInfo -or $operationUri.Query -or
                 $operationUri.Fragment -or ($operationUri.GetLeftPart([UriPartial]::Authority) -ine $fabricOrigin -and -not $regionalLocation) -or
                 $operationUri.AbsolutePath -notmatch '^/v1/operations/[^/]+/?$') {
                 throw 'Definition operation returned an unexpected Location URL.'
             }
-            # Regional Location headers still identify operations available on the public API; keep tokens on the selected API origin.
+            # Regional operations are also available on the selected API origin; keep tokens there.
             $operationUri = [uri]::new([uri]$fabricOrigin, $operationUri.AbsolutePath)
             do {
                 $retrySeconds = 2
@@ -2818,12 +2818,6 @@ function Get-FabricAppDaxCapture {
     }
     $stage = 'Discovery'
     $configurationError = $ModelMappingError
-    if ($Environment -ne 'Public') {
-        $capture.CaptureStatus = 'Failed'
-        $capture.CaptureError = 'Fabric App extraction is only supported in the Public cloud.'
-        Write-Host "[ERROR] App query extraction failed for $WorkspaceName ~ $AppName`: the preview hosting flow has only been verified in the Public cloud." -ForegroundColor Red
-        return [PSCustomObject]@{ Queries = @(); Models = @(); Capture = $capture; Error = 'Fabric App extraction is only supported in the Public cloud.' }
-    }
     try {
         $stage = 'Saved backup discovery'
         if ($BackupFailed) { throw 'The app definition backup did not complete in this run. Existing files will not be used.' }
@@ -3067,7 +3061,9 @@ function Export-FabricAppQueryWorkbook {
     $fullQueries = @($Queries | Where-Object { $_.Evidence -notin $fragmentEvidence })
     $fragmentQueries = @($Queries | Where-Object { $_.Evidence -in $fragmentEvidence })
     $unmappedQueries = @($fullQueries | Where-Object { -not $_.ModelId -or -not $_.ModelWorkspaceId })
-    Write-FabricAppLog INFO "Fabric App model mapping: $($fullQueries.Count - $unmappedQueries.Count) of $($fullQueries.Count) captured query rows resolved."
+    if ($fullQueries.Count -gt 0) {
+        Write-FabricAppLog INFO "Fabric App model mapping: $($fullQueries.Count - $unmappedQueries.Count) of $($fullQueries.Count) captured query rows resolved."
+    }
     if ($fragmentQueries.Count -gt 0) {
         $unmappedFragments = @($fragmentQueries | Where-Object { -not $_.ModelId -or -not $_.ModelWorkspaceId })
         Write-FabricAppLog INFO "Fabric App DAX fragments: $($fragmentQueries.Count - $unmappedFragments.Count) of $($fragmentQueries.Count) fragment rows have a connection-based model. Remaining fragments are matched by exact model-object names during dependency export, or stay unassigned."
@@ -4105,7 +4101,12 @@ function Export-FabricAppQueryDependencyDetail {
     )
 
     $ErrorActionPreference = 'Stop'
-    $result = Get-FabricAppQueryDependencies -Queries $Queries -ModelObjects $ModelObjects -AppModels $Models -Datasets $Datasets
+    $result = if ($Queries.Count -gt 0) {
+        Get-FabricAppQueryDependencies -Queries $Queries -ModelObjects $ModelObjects -AppModels $Models -Datasets $Datasets
+    }
+    else {
+        [PSCustomObject]@{ Queries = @(); Dependencies = @(); Status = @() }
+    }
     $path = Join-Path $BaseFolderPath 'Fabric App Detail.xlsx'
     $temporaryPath = Join-Path $BaseFolderPath ('AppQueryDependencies-' + [guid]::NewGuid().ToString('N') + '.xlsx')
     try {
@@ -4119,7 +4120,9 @@ function Export-FabricAppQueryDependencyDetail {
     if ($incomplete.Count) {
         Write-FabricAppLog WARN "$($incomplete.Count) app query row(s) have partial or unresolved dependencies. Review QueryDependencyStatus and unresolved QueryDependencies rows in $path."
     }
-    Write-FabricAppLog INFO "Exported $($result.Dependencies.Count) app query dependency edges to $path."
+    if ($Queries.Count -gt 0) {
+        Write-FabricAppLog INFO "Exported $($result.Dependencies.Count) app query dependency edges to $path."
+    }
 }
 
 function Export-FabricAppDaxEnvironment {
@@ -4176,7 +4179,7 @@ function Export-FabricAppDaxEnvironment {
     $requests = @($appContexts | Where-Object { $_.FrontendRoot } | ForEach-Object {
         [PSCustomObject]@{ Key = $_.Key; FrontendRoot = $_.FrontendRoot; MaxAssets = $MaxAssets }
     })
-    if ($Environment -eq 'Public' -and $requests.Count -gt 0) {
+    if ($requests.Count -gt 0) {
         Write-Host "[INFO] Fabric App query extraction started for $($requests.Count) app(s)."
         try {
             $extractResults = Invoke-FabricAppExtract -Requests $requests -TabularEditorPath $TabularEditorPath -BlankModelPath $BlankModelPath -ScriptPath $ExtractScriptPath -WorkingDirectory $BaseFolderPath -ErrorAction Stop
@@ -4353,9 +4356,6 @@ if ($runMode -eq 'Cancel') {
 }
 
 if ($runMode -eq 'FabricApps') {
-    if ($EnvironmentForEndpoints -ne 'Public') {
-        throw "Fabric App extraction is only supported in the Public cloud."
-    }
     $appSelectionComplete = $false
     while (-not $appSelectionComplete) {
         $appScope = Show-ModelScopeDialog -Title "ImpactIQ - Fabric App Selection Scope" -ItemLabel "Fabric Apps"
@@ -7106,7 +7106,8 @@ else {
 }
 
 $EnableFabricAppDax = $true
-if ($EnableFabricAppDax -and $global:RunMode -in @('Workspaces', 'FabricApps')) {
+if ($EnableFabricAppDax -and $global:RunMode -in @('Workspaces', 'FabricApps') -and
+    @($appQueryItems | Where-Object { $_.FabricItemType -eq 'AppBackend' }).Count -gt 0) {
     try {
         Export-FabricAppDaxEnvironment -Items @($appQueryItems) -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -ConnectionCache $script:FabricAppCaptures -Environment $EnvironmentForEndpoints -Datasets @($datasetsInfo) -Workspaces @($workspacesInfo) -TabularEditorPath $TabularEditor2Path -BlankModelPath (Join-Path $configFolder 'Blank Model.bim') -ExtractScriptPath $Script5Path -ModelObjects @($semanticModelsCsvData) -ErrorAction Stop
     }

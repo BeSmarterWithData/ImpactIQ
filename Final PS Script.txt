@@ -1042,10 +1042,19 @@ function Connect-PowerBI {
         if (-not $script:ImpactIQAzContext) {
             throw 'Power BI sign-in requires a completed Azure sign-in first.'
         }
+        $signInParameters = @{ Environment = $EnvironmentForEndpoints; ErrorAction = 'Stop'; WarningAction = 'Continue' }
+        $userParameterSet = (Get-Command Connect-PowerBIServiceAccount -ErrorAction Stop).ParameterSets |
+            Where-Object { $_.Name -eq 'User' }
+        if ($userParameterSet -and 'Tenant' -in $userParameterSet.Parameters.Name) {
+            $signInParameters.Tenant = $script:ImpactIQAzContext.Tenant.Id
+        }
+        else {
+            Write-Warning 'This Power BI module does not support tenant-specific interactive sign-in. Choose the same account and organization used for Azure sign-in.'
+        }
         for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
             try {
                 Write-Host "[INFO] Connecting to Power BI using environment: $EnvironmentForEndpoints" -ForegroundColor Cyan
-                Connect-PowerBIServiceAccount -Tenant $script:ImpactIQAzContext.Tenant.Id -Environment $EnvironmentForEndpoints -ErrorAction Stop -WarningAction Continue | Out-Null
+                Connect-PowerBIServiceAccount @signInParameters | Out-Null
                 $authorization = [string](Get-PowerBIAccessToken -ErrorAction Stop -WarningAction Continue).Authorization
                 if ([string]::IsNullOrWhiteSpace(($authorization -replace '^Bearer\s*', ''))) {
                     throw 'Power BI sign-in returned an empty access token.'

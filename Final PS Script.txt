@@ -480,8 +480,12 @@ function Initialize-ImpactIQModules {
     $requiredModules = @('ImportExcel', 'Az.Accounts', 'MicrosoftPowerBIMgmt.Profile')
     try {
         foreach ($module in $requiredModules) {
+            $moduleParameters = @{ Name = $module }
+            if ($module -eq 'MicrosoftPowerBIMgmt.Profile') {
+                $moduleParameters.MinimumVersion = '1.3.84'
+            }
             try {
-                $moduleInfo = Import-Module -Name $module -PassThru -ErrorAction Stop
+                $moduleInfo = Import-Module @moduleParameters -PassThru -ErrorAction Stop
                 if (-not $moduleInfo) { throw "Import did not confirm that $module was loaded." }
                 continue
             }
@@ -500,8 +504,8 @@ function Initialize-ImpactIQModules {
                     }
                     $installationReady = $true
                 }
-                Install-Module -Name $module -Repository PSGallery -Scope CurrentUser -Force -ErrorAction Stop
-                $moduleInfo = Import-Module -Name $module -PassThru -Force -ErrorAction Stop
+                Install-Module @moduleParameters -Repository PSGallery -Scope CurrentUser -Force -ErrorAction Stop
+                $moduleInfo = Import-Module @moduleParameters -PassThru -Force -ErrorAction Stop
                 if (-not $moduleInfo) { throw "Import did not confirm that $module was loaded." }
             }
             catch {

@@ -103,6 +103,7 @@ When analysis starts, Impact IQ also updates the governance template in that fol
 > **Start Your Analysis**: Choose your backup location and select **Start analysis**.
 > - Follow the Microsoft sign-in prompts and choose your cloud environment (Public is the default).
 > - Choose full workspaces or specific reports, models, Data Agents, or Fabric Apps.
+> - Selection items stay on one line. Scroll horizontally for long names and details, or hover over a checkbox item to see its full text.
 > - Follow live progress with details shown by default; use **Hide details** for a simpler view or **View run detail** to review the full output.
 
 #### ✅ Step 4: Open the Power BI File  

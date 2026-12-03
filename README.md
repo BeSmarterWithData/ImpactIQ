@@ -9,7 +9,7 @@
 
 # Impact Analysis and Governance for Power BI + Fabric
 
-➡️ [**Download Impact IQ - One-Click Update & Run Tool**](https://github.com/BeSmarterWithData/ImpactIQ/releases/download/v2.0/ImpactIQ.bat)
+## ➡️ [Download Impact IQ - One-Click Update & Run Tool](https://github.com/BeSmarterWithData/ImpactIQ/releases/latest/download/ImpactIQ.bat)
 
 ### This all-in-one solution is designed to be run by ANYONE.
 - Everything within the script is limited to your access within the Power BI and/or Fabric environment.
@@ -62,7 +62,7 @@ You’ve got **two ways** to get started:
 ### 🟢 Option 1 — One-Click Update & Run Tool (Recommended)  
 Always up-to-date and the easiest way to get started.  
 
-➡️ [**Download Impact IQ - One-Click Update & Run Tool**](https://github.com/BeSmarterWithData/ImpactIQ/releases/download/v2.0/ImpactIQ.bat)
+## ➡️ [Download Impact IQ - One-Click Update & Run Tool](https://github.com/BeSmarterWithData/ImpactIQ/releases/latest/download/ImpactIQ.bat)
 
 This automatically:  
 1. Pulls the latest repo from GitHub

@@ -105,6 +105,7 @@ When analysis starts, Impact IQ also updates the governance template in that fol
 > - Choose full workspaces or specific reports, models, Data Agents, or Fabric Apps.
 > - Selection items stay on one line. Scroll horizontally for long names and details, or hover over a checkbox item to see its full text.
 > - Follow live progress with details shown by default; use **Hide details** for a simpler view or **View run detail** to review the full output.
+> - **Stop** keeps backups already written and hides the activity panel. Select **Start analysis** to begin a fresh run; a successful run shows the finished screen.
 
 #### ✅ Step 4: Open the Power BI File  
 > Select **Open Governance Report / Model** when finished, or open `Power BI Governance Model.pbit` in your chosen backup folder.
@@ -240,6 +241,11 @@ When analysis starts, Impact IQ also updates the governance template in that fol
 ### 12. Fabric App Backup and Model Usage
 - Saves accessible Fabric App definitions in organized, dated backup folders.
 - Explore captured app queries, connected semantic models, and the model objects referenced by those queries in Excel.
+- Standalone qualified DAX literals such as `'Flags'[On]` are inspected even when short. A matching model object still requires the app's saved model scope and model metadata.
+- A query property that uses `replaceAll` with a literal table placeholder and a literal table name can add verified field references. The original query and unresolved rows are preserved; runtime substitutions are not guessed.
+- `Composed query reference` rows add exact model matches from supported literal field projections or literal rows passed into a query builder. They supplement the original query text and can represent a specific application branch, not every execution.
+- A function that returns its query argument after `replace`/`replaceAll` of literal placeholders contributes the DAX its fill always contains: constant templates, and helper functions whose returned array or template is unconditional. Anything inside a conditional or built from runtime values is skipped, so those rows are only the references every execution contains.
+- A query that returns a whole table (`EVALUATE 'Table'`, optionally with `ORDER BY`) also gets any `Table[Column]` or `'Table'[Column]` string the app names as a result column, because every column of that table is in the result.
 - Choose specific apps and their connected models for a focused review. API requests use your selected cloud environment, and saved app scripts are parsed locally.
 
 ### 13. Fabric Connections and Gateways

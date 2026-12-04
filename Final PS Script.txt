@@ -2857,6 +2857,7 @@ function Get-FabricAppDaxCapture {
                             text = [string]$query['text']
                             expressions = @($query['expressions'])
                             valueExpressions = @($query['valueExpressions'])
+                            composedRows = @($query['composedRows'])
                             connectionAliases = @($query['connectionAliases'])
                             unexpandedSource = [string]$query['unexpandedSource']
                         }
@@ -3033,6 +3034,7 @@ function ConvertTo-FabricAppQueryRows {
                 UnexpandedSource = $(if ($query.PSObject.Properties['unexpandedSource']) { [string]$query.unexpandedSource } else { '' })
                 TemplateExpressions = @($query.expressions | Where-Object { $null -ne $_ })
                 TemplateValueExpressions = @($(if ($query.PSObject.Properties['valueExpressions']) { $query.valueExpressions }) | Where-Object { $null -ne $_ })
+                ComposedRows = @($(if ($query.PSObject.Properties['composedRows']) { $query.composedRows }) | Where-Object { $_ })
                 TemplateConstants = $(if ($Catalog.PSObject.Properties['constants'] -and $Catalog.constants) { $Catalog.constants } else { @{} })
                 TemplateFieldCatalog = @($(if ($Catalog.PSObject.Properties['fieldCatalog']) { $Catalog.fieldCatalog }))
             }
@@ -3142,7 +3144,7 @@ function Export-FabricAppQueryWorkbook {
             foreach ($header in $definition.Headers) { $headers.Add($header) }
             foreach ($record in $definition.Rows) {
                 foreach ($property in $record.PSObject.Properties.Name) {
-                    if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog')) { continue }
+                    if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'ComposedRows')) { continue }
                     if (-not $headers.Contains($property)) { $headers.Add($property) }
                 }
             }
@@ -3958,7 +3960,7 @@ function Get-FabricAppQueryDependencies {
             $text = $item.Text
             $identity = @($query.WorkspaceId, $query.AppId, $query.SourceUrl, $query.QuerySymbol, $query.ConnectionAlias, $query.ModelWorkspaceId, $query.ModelId, $text) | ConvertTo-Json -Compress
             $queryId = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '').ToLowerInvariant()
-            $exportQuery = $query | Select-Object * -ExcludeProperty TemplateExpressions, TemplateValueExpressions, TemplateConstants, TemplateFieldCatalog
+            $exportQuery = $query | Select-Object * -ExcludeProperty TemplateExpressions, TemplateValueExpressions, TemplateConstants, TemplateFieldCatalog, ComposedRows
             $exportQuery | Add-Member -NotePropertyName QueryId -NotePropertyValue $queryId -Force
             $exportQuery | Add-Member -NotePropertyName ModelSelection -NotePropertyValue $item.ModelSelection -Force
             $exportQuery | Add-Member -NotePropertyName RejectedModels -NotePropertyValue $item.RejectedModels -Force
@@ -3992,7 +3994,7 @@ function Get-FabricAppQueryDependencies {
                     Resolution = $(if ($resolved) { 'Resolved' } else { 'Unresolved' }); Detail = $Detail
                     ReasonCode = $Reason; ExistsInOtherModels = ($OtherModels -join '; ')
                 })
-                if ($resolved -and $Kind -eq 'Direct query reference') { $directObjects[$targetKey] = $true }
+                if ($resolved -and $Kind -in @('Direct query reference', 'Composed query reference')) { $directObjects[$targetKey] = $true }
             }
             function Add-QueryReferences($Parent, [object[]]$References, [string]$Kind, [int]$Depth, [string]$ResolutionError = '', [string]$ResolutionCode = '') {
                 foreach ($reference in $References) {
@@ -4082,6 +4084,25 @@ function Get-FabricAppQueryDependencies {
                 }
                 catch [FormatException] {
                     Add-QueryEdge $root ([PSCustomObject]@{ Type = 'Unknown'; Table = ''; Name = '' }) 'Direct query reference' 1 $_.Exception.Message 'ParseError'
+                }
+                # Composed matches supplement lineage without changing routing, query text or unresolved rows.
+                if ($query.PSObject.Properties['ComposedRows'] -and $item.ModelSelection -notlike 'Ambiguous*' -and
+                    $query.ModelMappingEvidence -in @('ConnectionAlias', 'SingleConfiguredModel')) {
+                    foreach ($rowExpression in $query.ComposedRows) {
+                        try { $composedReferences = @(Get-FabricAppDaxReferences -Text "EVALUATE $rowExpression") }
+                        catch [FormatException] {
+                            Write-FabricAppLog WARN "Could not analyze a composed row in Fabric App '$($query.AppName)', query '$($query.QuerySymbol)': $($_.Exception.Message)"
+                            continue
+                        }
+                        foreach ($reference in $composedReferences) {
+                            if ($reference.Kind -ne 'Field') { continue }
+                            $target = Resolve-QueryReference $reference $model
+                            if ($target -and -not $directObjects.ContainsKey($target.Key) -and
+                                -not $seenEdges.ContainsKey(($root.Key + [char]1 + $target.Key + [char]1 + 'Catalog field reference'))) {
+                                Add-QueryEdge $root $target 'Composed query reference' 1
+                            }
+                        }
+                    }
                 }
                 # References that exist only at runtime are incomplete evidence, not proof of a wrong model or name.
                 if ($queryState.Unresolved -gt $queryState.Incomplete) { $status = 'UnresolvedReferences' }

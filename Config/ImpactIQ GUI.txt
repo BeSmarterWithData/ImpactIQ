@@ -876,6 +876,7 @@ $controls.Run.Add_Click({
         $startInfo.UseShellExecute = $true
         $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
         $state.Process = [Diagnostics.Process]::Start($startInfo)
+        $state.StoppedByUser = $false
         $state.Issues = $false
         $state.Stopwatch = [Diagnostics.Stopwatch]::StartNew()
         $state.ErrorLogPath = Join-Path $state.Folder 'Config\Error Log.txt'
@@ -895,6 +896,7 @@ $controls.Run.Add_Click({
         $controls.Status.Text = 'Preparing analysis...'
         $controls.Detail.Text = 'Tool setup and checks run in the background. Selection steps will appear here.'
         $controls.Progress.IsIndeterminate = $true
+        $controls.Progress.Visibility = 'Visible'
         $controls.Run.IsEnabled = $false
         $controls.Browse.IsEnabled = $false
         $controls.Folder.IsEnabled = $false
@@ -1017,6 +1019,8 @@ $timer.Add_Tick({
             if ($state.StoppedByUser) {
                 $controls.Status.Text = 'Analysis stopped'
                 $controls.Detail.Text = 'You stopped the analysis. Backups already written are kept.' + $elapsedSuffix
+                $controls.LogPanel.Visibility = 'Collapsed'
+                $controls.Progress.Visibility = 'Collapsed'
             }
             elseif (Test-Path -LiteralPath $state.ResultPath -PathType Leaf) {
                 $result = Get-Content -LiteralPath $state.ResultPath -Raw | ConvertFrom-Json

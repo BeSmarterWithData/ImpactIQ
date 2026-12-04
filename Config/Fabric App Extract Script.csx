@@ -78,6 +78,7 @@ class FaQuery
     public List<string> Expressions = new List<string>();
     // Interpolations that only carry data (numbers, escaped text, value lists); they cannot declare or name DAX objects.
     public List<string> ValueExpressions = new List<string>();
+    public List<string> ComposedRows = new List<string>();
     public int Start;
     public int End;
     public int Line;
@@ -121,6 +122,24 @@ class FaDecl
     public int Start;
     public int End;
     public int TokenIndex;
+}
+
+// A declaration of a name and the source span in which it is visible.
+class FaNameDecl
+{
+    public int Index;
+    public string Keyword;
+    public int ScopeStart;
+    public int ScopeEnd;
+}
+
+// A function whose first parameter is returned after literal placeholder substitutions.
+class FaFillWrapper
+{
+    public string Name;
+    public int NameIndex;
+    public int ExpressionPosition;
+    public List<string[]> Fills;
 }
 
 class FaFunctionScope
@@ -298,6 +317,59 @@ class FaTemplateExpander
             cursor = open + 2;
         }
         return found;
+    }
+
+    // Replaces each top-level interpolation with a marker no DAX reference can span, or null when one cannot be delimited.
+    public static string StripInterpolations(string text)
+    {
+        FaTemplateExpander expander = new FaTemplateExpander();
+        StringBuilder builder = new StringBuilder();
+        int cursor = 0;
+        int open;
+        while ((open = text.IndexOf("${", cursor, StringComparison.Ordinal)) >= 0)
+        {
+            int close = expander.FindExpressionEnd(text, open + 2);
+            if (close < 0) return null;
+            builder.Append(text, cursor, open - cursor).Append('\u0001');
+            cursor = close + 1;
+        }
+        builder.Append(text, cursor, text.Length - cursor);
+        return builder.ToString();
+    }
+
+    // `receiver.replace("A", x).replaceAll("B", y)` as (placeholder, replacement expression) pairs, or null for anything else.
+    public static List<string[]> ReplaceChain(string expression, string receiver)
+    {
+        FaTemplateExpander expander = new FaTemplateExpander();
+        string text = expression.Trim();
+        if (text.Length <= receiver.Length || !text.StartsWith(receiver, StringComparison.Ordinal) ||
+            !(char.IsWhiteSpace(text[receiver.Length]) || text[receiver.Length] == '.')) return null;
+        List<string[]> pairs = new List<string[]>();
+        int cursor = receiver.Length;
+        while (true)
+        {
+            while (cursor < text.Length && char.IsWhiteSpace(text[cursor])) cursor++;
+            if (cursor >= text.Length) break;
+            if (text[cursor] != '.') return null;
+            cursor++;
+            while (cursor < text.Length && char.IsWhiteSpace(text[cursor])) cursor++;
+            if (string.CompareOrdinal(text, cursor, "replaceAll", 0, 10) == 0) cursor += 10;
+            else if (string.CompareOrdinal(text, cursor, "replace", 0, 7) == 0) cursor += 7;
+            else return null;
+            while (cursor < text.Length && char.IsWhiteSpace(text[cursor])) cursor++;
+            if (cursor >= text.Length || text[cursor] != '(') return null;
+            int close = expander.FindCallEnd(text, cursor);
+            if (close < 0) return null;
+            List<string> arguments = expander.SplitArguments(text.Substring(cursor + 1, close - cursor - 1));
+            if (arguments == null || arguments.Count != 2) return null;
+            string placeholder = arguments[0].Trim();
+            if (placeholder.Length < 3 || (placeholder[0] != '`' && placeholder[0] != '"' && placeholder[0] != '\'') ||
+                placeholder[placeholder.Length - 1] != placeholder[0] || placeholder.IndexOf("${", StringComparison.Ordinal) >= 0 ||
+                placeholder.IndexOf('\\') >= 0) return null;
+            pairs.Add(new string[] { placeholder.Substring(1, placeholder.Length - 2), arguments[1].Trim() });
+            cursor = close + 1;
+        }
+        return pairs.Count > 0 ? pairs : null;
     }
 
     List<string> GetExpressions(string text)
@@ -651,6 +723,7 @@ class FaParser
     // Further JavaScript runtime artifacts: inspected-object markers and lowercase kebab/dotted identifiers.
     static readonly Regex ConfigArtifactExtra = new Regex(@"^\[(?:object [A-Za-z]\w*|null|undefined|NaN|Infinity|Circular|Object|Array|Function|Symbol|Getter|Setter|Getter/Setter|[a-z0-9]+(?:[-.][a-z0-9]+)+)\]$", RegexOptions.CultureInvariant);
     static readonly Regex QuotedTableColumn = new Regex(@"'[^'\r\n]+'\[[^\]\r\n]+\]", RegexOptions.CultureInvariant);
+    static readonly Regex ExactQualifiedField = new Regex(@"\A\s*'(?:[^'\r\n]|'')+'\s*\[(?:[^\]\r\n]|\]\])+\]\s*\z", RegexOptions.CultureInvariant);
     static readonly Regex TableOrMeasure = new Regex(@"'[^'\r\n]+'\s*\[[^\]\r\n]+\]|(?<![\w'\]])\[[A-Za-z_][^\]\r\n]*\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex DaxFunctionOrKeyword = new Regex(@"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|\b(?:EVALUATE|DEFINE|VAR)\b", RegexOptions.CultureInvariant);
     static readonly Regex OwnerPattern = new Regex(@"(?:function\s+(?<name>[\w$]+)\([^{}]*\)\s*\{\s*return\s*|(?:const|let|var)\s+(?<name>[\w$]+)\s*=\s*)$", RegexOptions.CultureInvariant);
@@ -802,6 +875,7 @@ class FaParser
             isQuery = QueryHeadWithVar.IsMatch(remaining);
         }
         string fragmentEvidence = "";
+        bool shortQualifiedField = false;
         if (!isQuery && text.Length > 2 && text.IndexOf('[') >= 0)
         {
             if (expressions.Count == 0 && ConfigFragment.IsMatch(text))
@@ -813,6 +887,11 @@ class FaParser
             {
                 fragmentEvidence = "DaxFragment";
             }
+            else if (FaOptions.Improved && expressions.Count == 0 && text.Length <= 20 && ExactQualifiedField.IsMatch(text))
+            {
+                fragmentEvidence = "DaxFragment";
+                shortQualifiedField = true;
+            }
         }
         if (isQuery || fragmentEvidence.Length > 0)
         {
@@ -820,7 +899,8 @@ class FaParser
             string prefix = src.Substring(prefixStart, start - prefixStart);
             Match owner = OwnerPattern.Match(prefix);
             string symbol;
-            if (owner.Success) symbol = owner.Groups["name"].Value;
+            if (shortQualifiedField) symbol = "qualified_field_" + start;
+            else if (owner.Success) symbol = owner.Groups["name"].Value;
             else if (isQuery) { queryCount++; symbol = "query_" + queryCount; }
             else { fragmentCount++; symbol = "fragment_" + fragmentCount; }
             if (owner.Success && isQuery) queryCount++;
@@ -1179,6 +1259,12 @@ class FaParser
     static readonly Regex FieldName = new Regex(@"^[^\[\]'""\r\n]{1,100}$", RegexOptions.CultureInvariant);
     static readonly Regex InterpolatedName = new Regex(@"\$\{\s*([A-Za-z_$][\w$]*)\s*[(}]", RegexOptions.CultureInvariant);
     static readonly Regex CalledName = new Regex(@"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(", RegexOptions.CultureInvariant);
+    static readonly Regex TrimmedName = new Regex(@"\$\{\s*([A-Za-z_$][\w$]*)\.trim\(\)\s*\}", RegexOptions.CultureInvariant);
+    static readonly Regex WholeTableQuery = new Regex(@"^\s*EVALUATE\s+(?:'(?<table>[^'\r\n]+)'|(?<table>[A-Za-z_]\w*))\s*(?:ORDER\s+BY\b[\s\S]*)?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex HelperConstant = new Regex(@"^(?<helper>[A-Za-z_$][\w$]*)\(\s*(?<argument>`[^`$\\]*`|'[^'\\]*'|""[^""\\]*"")\s*\)$", RegexOptions.CultureInvariant);
+    static readonly Regex SingleName = new Regex(@"^[A-Za-z_$][\w$]*$", RegexOptions.CultureInvariant);
+    static readonly Regex QuotedTemplateArgument = new Regex(@"\(\s*`([^`$\\""]*)`\s*\)", RegexOptions.CultureInvariant);
     static readonly Regex ExpressionHead = new Regex(@"^\s*([A-Za-z_$][\w$]*)", RegexOptions.CultureInvariant);
     static readonly Regex UpperName = new Regex(@"^[A-Z][A-Z0-9_.]*$", RegexOptions.CultureInvariant);
     static readonly Regex BodyPiece = new Regex(@"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|(?<![\w'\]])\[[A-Za-z_][^\]]*\]", RegexOptions.CultureInvariant);
@@ -1195,6 +1281,8 @@ class FaParser
     List<FaImport> moduleImports = new List<FaImport>();
     Dictionary<string, string> moduleExports = new Dictionary<string, string>(StringComparer.Ordinal);
     Dictionary<int, string> declarationKeyword = new Dictionary<int, string>();
+    Dictionary<int, int> compositionDeclarations = new Dictionary<int, int>();
+    Dictionary<string, List<int>> literalReplacementSites = new Dictionary<string, List<int>>(StringComparer.Ordinal);
     Dictionary<string, FaBinding> inlineBindings = new Dictionary<string, FaBinding>(StringComparer.Ordinal);
 
     FaCatalog Run()
@@ -1209,10 +1297,17 @@ class FaParser
         if (FaOptions.Improved) BuildAliasEntries();
         BuildConstants();
         DiscoverInlineBindings();
+        BuildScopes();
+        if (FaOptions.Improved)
+        {
+            FindComposedRows();
+            FindLiteralTableReplacements();
+            FindFilledPlaceholders();
+            FindWholeTableResultColumns();
+        }
         ExpandInlineQueries();
         if (FaOptions.Improved) ClassifyValueExpressions();
         BuildDiagnostics();
-        BuildScopes();
         BuildOwners();
         AddWrapperRoutes();
         AddConnectionRoutes();
@@ -1559,12 +1654,18 @@ class FaParser
         for (int tokenIndex = 0; tokenIndex < tokens.Count; tokenIndex++)
         {
             FaTok token = tokens[tokenIndex];
+            if (FaOptions.Improved && token.Kind == "word" && IsLiteralReplacementQuery(tokenIndex) &&
+                !literalReplacementSites.ContainsKey(token.Value))
+            {
+                literalReplacementSites.Add(token.Value, new List<int>());
+            }
             if (token.Kind == "template")
             {
                 if (token.Value.IndexOf("${", StringComparison.Ordinal) < 0) continue;
                 foreach (Match usage in InterpolatedName.Matches(token.Value)) inlineNeeded.Add(usage.Groups[1].Value);
                 // Calls inside larger expressions are registered too, so the diagnostics can say whether the helper is inlinable.
                 foreach (Match usage in CalledName.Matches(token.Value)) inlineNeeded.Add(usage.Groups[1].Value);
+                if (FaOptions.Improved) foreach (Match usage in TrimmedName.Matches(token.Value)) inlineNeeded.Add(usage.Groups[1].Value);
             }
             else if (token.Kind == "word" && (CIs(tokenIndex, "import") || CIs(tokenIndex, "export")) && tokenIndex + 2 < tokens.Count)
             {
@@ -1602,7 +1703,7 @@ class FaParser
                 if (!added) break;
             }
         }
-        if (inlineNeeded.Count > 0)
+        if (inlineNeeded.Count > 0 || literalReplacementSites.Count > 0)
         {
             int inlineTokenCount = tokens.Count;
             Stack<int> inlineBlockStack = new Stack<int>();
@@ -1644,6 +1745,9 @@ class FaParser
                 else if (token.Kind == "word")
                 {
                     string tokenText = token.Value;
+                    List<int> replacementSites;
+                    bool trackedReplacement = literalReplacementSites.TryGetValue(tokenText, out replacementSites);
+                    if (trackedReplacement) replacementSites.Add(tokenIndex);
                     bool isDeclarator = false;
                     string declaratorKeyword = null;
                     if (tokenText == "const" || tokenText == "let" || tokenText == "var")
@@ -1673,6 +1777,20 @@ class FaParser
                             inlineSites.Add(tokenIndex);
                             if (isDeclarator) declarationKeyword[tokenIndex] = declaratorKeyword;
                             else if (CIn(tokenIndex - 1, "const", "let", "var", "function", "class")) declarationKeyword[tokenIndex] = tokens[tokenIndex - 1].Value;
+                        }
+                    }
+                    if (FaOptions.Improved && Is(tokenIndex + 1, "="))
+                    {
+                        if ((CIs(tokenIndex - 1, "const") || declaratorKeyword == "const") &&
+                            (Is(tokenIndex + 2, "[") || (K(tokenIndex + 2) == "word" && Is(tokenIndex + 3, "=>"))))
+                        {
+                            compositionDeclarations[tokenIndex] = inlineBlockStack.Count > 0 ? inlineBlockStack.Peek() : -1;
+                        }
+                        else if (trackedReplacement && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
+                            (CIn(tokenIndex - 1, "const", "var") || FaPs.CIn(declaratorKeyword, "const", "var")) &&
+                            IsPlainJsLiteral(tokenIndex + 2))
+                        {
+                            compositionDeclarations[tokenIndex] = -1;
                         }
                     }
                 }
@@ -1722,6 +1840,545 @@ class FaParser
             ResolveBindingAliases();
             CollectExclusions();
         }
+    }
+
+    static readonly Regex ColumnProjection = new Regex(
+        @"^\s*(?<list>[A-Za-z_$][\w$]*)\s*\.map\(\s*\(\s*\{\s*label\s*:\s*(?<label>[A-Za-z_$][\w$]*)\s*,\s*field\s*:\s*(?<field>[A-Za-z_$][\w$]*)\s*\}\s*\)\s*=>\s*`""\$\{\k<label>\}""\s*,\s*'(?<table>[\w .&()-]+)'\s*\[\$\{\k<field>\}\]`\s*\)\.join\(\s*(?<quote>['""`])\s*,\s*\k<quote>\s*\)\s*$",
+        RegexOptions.CultureInvariant);
+    static readonly Regex ReadOnlyLabelMap = new Regex(
+        @"^\(\s*\{\s*label\s*:\s*(?<label>[A-Za-z_$][\w$]*)\s*\}\s*\)\s*=>\s*\[\s*\k<label>\s*,\s*[A-Za-z_$][\w$]*\[\k<label>\]\s*(?:\?\?\s*null\s*)?\]$",
+        RegexOptions.CultureInvariant);
+    static readonly Regex TableArgumentWrapper = new Regex(
+        @"^(?:\$\{\s*[A-Za-z_$][\w$]*\s*\}\s*)?EVALUATE\s+CALCULATETABLE\s*\(\s*\$\{\s*(?<parameter>[A-Za-z_$][\w$]*)\s*\}\s*[,)]",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex RowExpression = new Regex(@"^\s*ROW\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex SelectColumnsInput = new Regex(@"\bEVALUATE\s+SELECTCOLUMNS\s*\(\s*[A-Za-z_][\w]*\s*,\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex DaxCompositionTokens = new Regex(@"//[^\r\n]*|--[^\r\n]*|/\*[\s\S]*?\*/|""(?:[^""]|"""")*""|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|[^\s]", RegexOptions.CultureInvariant);
+    static readonly Regex TablePlaceholder = new Regex(@"\A__[A-Za-z0-9_]+__\z", RegexOptions.CultureInvariant);
+    static readonly Regex LiteralTableName = new Regex(@"\A[\w .&()|,-]+\z", RegexOptions.CultureInvariant);
+
+    bool IsPlainJsLiteral(int index)
+    {
+        return (K(index) == "string" || K(index) == "template") && !V(index).Contains("${");
+    }
+
+    bool IsLiteralReplacementQuery(int index)
+    {
+        return CIs(index - 1, ":") && CIn(index - 2, "query", "dax") && K(index - 3) == "punct" && In(index - 3, "{", ",") &&
+            CIs(index + 1, ".") && CIs(index + 2, "replaceAll") && CIs(index + 3, "(") &&
+            IsPlainJsLiteral(index + 4) && CIs(index + 5, ",") && IsPlainJsLiteral(index + 6) &&
+            CIs(index + 7, ")") && K(index + 8) == "punct" && In(index + 8, ",", "}") &&
+            TablePlaceholder.IsMatch(V(index + 4)) && LiteralTableName.IsMatch(V(index + 6)) &&
+            V(index + 6).Trim().Length > 0 && !TablePlaceholder.IsMatch(V(index + 6));
+    }
+
+    void FindLiteralTableReplacements()
+    {
+        if (literalReplacementSites.Count == 0) return;
+        Dictionary<int, FaQuery> queriesByStart = ordered.Where(q => q.Evidence == "StaticCandidate").ToDictionary(q => q.Start);
+        foreach (List<int> sites in literalReplacementSites.Values)
+        {
+            // A second use outside a supported replacement can be a shadowing declaration or a different query consumer.
+            if (sites.Count < 2) continue;
+            int declaration = sites[0];
+            int block;
+            FaQuery query;
+            if (!compositionDeclarations.TryGetValue(declaration, out block) || block != -1 ||
+                !IsPlainJsLiteral(declaration + 2) || K(declaration + 3) != "punct" || !In(declaration + 3, ",", ";") ||
+                !queriesByStart.TryGetValue(tokens[declaration + 2].Start, out query) ||
+                sites.Skip(1).Any(site => !IsLiteralReplacementQuery(site))) continue;
+            foreach (int site in sites.Skip(1))
+            {
+                string placeholder = "'" + V(site + 4) + "'";
+                string table = "'" + V(site + 6) + "'";
+                List<string> references = new List<string>();
+                for (Match token = DaxCompositionTokens.Match(query.Text); token.Success; token = token.NextMatch())
+                {
+                    if (token.Value != placeholder) continue;
+                    Match field = token.NextMatch();
+                    if (field.Success && field.Value.StartsWith("[", StringComparison.Ordinal) && field.Value.EndsWith("]", StringComparison.Ordinal))
+                    {
+                        references.Add(table + field.Value);
+                    }
+                }
+                AddComposedFieldRow(query, references.Distinct(StringComparer.Ordinal).ToList());
+            }
+        }
+    }
+
+    static void AddComposedFieldRow(FaQuery query, List<string> references)
+    {
+        if (references.Count == 0) return;
+        string row = "ROW(" + string.Join(", ", references.Select((reference, index) => "\"Field" + index + "\", " + reference)) + ")";
+        if (!query.ComposedRows.Contains(row)) query.ComposedRows.Add(row);
+    }
+
+    static bool IsLiteralRow(string text)
+    {
+        Match head = RowExpression.Match(text);
+        if (!head.Success || text.Contains("${")) return false;
+        int depth = 0;
+        for (Match token = DaxCompositionTokens.Match(text, head.Length - 1); token.Success; token = token.NextMatch())
+        {
+            if (token.Value == "(") depth++;
+            else if (token.Value == ")" && --depth == 0) return string.IsNullOrWhiteSpace(text.Substring(token.Index + 1));
+        }
+        return false;
+    }
+
+    void FindComposedRows()
+    {
+        List<FaQuery> dynamicQueries = ordered.Where(q => q.Evidence == "DynamicTemplate").ToList();
+        if (dynamicQueries.Count == 0) return;
+        var projectionQueries = dynamicQueries.SelectMany(q => q.Expressions.Select(e => new { Query = q, Expression = e, Match = ColumnProjection.Match(e) }))
+            .Where(item => item.Match.Success);
+        foreach (var item in projectionQueries)
+        {
+            string marker = "${" + item.Expression + "}";
+            int position = item.Query.Text.IndexOf(marker, StringComparison.Ordinal);
+            if (position < 0 || item.Query.Text.IndexOf(marker, position + marker.Length, StringComparison.Ordinal) >= 0) continue;
+            string suffix = item.Query.Text.Substring(position + marker.Length).TrimStart();
+            if (!suffix.StartsWith(",", StringComparison.Ordinal) && !suffix.StartsWith(")", StringComparison.Ordinal)) continue;
+            string prefix = item.Query.Text.Substring(0, position);
+            Match projection = SelectColumnsInput.Match(prefix);
+            if (!projection.Success) continue;
+            // A textual match inside a DAX string or comment is not a projection.
+            if (DaxCompositionTokens.Matches(item.Query.Text).Cast<Match>().TakeWhile(m => m.Index < projection.Index)
+                .Any(m => m.Index + m.Length > projection.Index)) continue;
+            string table = item.Match.Groups["table"].Value;
+            List<string> fields = ReadProjectionFields(item.Match.Groups["list"].Value, item.Query.Start);
+            AddComposedFieldRow(item.Query, fields.Select(f => "'" + table + "'[" + f + "]").ToList());
+        }
+
+        Dictionary<int, FaQuery> wrappers = dynamicQueries.Where(q => TableArgumentWrapper.IsMatch(q.Text)).ToDictionary(q => q.Start);
+        if (wrappers.Count == 0) return;
+        foreach (KeyValuePair<int, int> declaration in compositionDeclarations)
+        {
+            int site = declaration.Key;
+            if (K(site + 2) != "word" || !Is(site + 3, "=>")) continue;
+            int literal = FindInlineLiteral(site + 3);
+            FaQuery query;
+            if (literal < 0 || K(literal) != "template" || !wrappers.TryGetValue(tokens[literal].Start, out query) ||
+                TableArgumentWrapper.Match(query.Text).Groups["parameter"].Value != V(site + 2) ||
+                K(literal + 1) != "punct" || !In(literal + 1, ",", ";", "}")) continue;
+            FaRange scope = FunctionAt(tokens[site].Start);
+            if (scope == null || scope.OpenIndex != declaration.Value) continue;
+            List<string> rows = new List<string>();
+            bool safe = true;
+            for (int i = scope.OpenIndex + 1; i < scope.CloseIndex; i++)
+            {
+                if (i == site || K(i) != "word" || !CIs(i, V(site))) continue;
+                int argument = i + 2;
+                if (!Is(i + 1, "(") || In(i - 1, ".", "?", "new") ||
+                    (K(argument) != "string" && K(argument) != "template") || !Is(argument + 1, ")"))
+                {
+                    safe = false;
+                    break;
+                }
+                if (CIs(i - 1, "return") && !src.Substring(tokens[i - 1].End, tokens[i].Start - tokens[i - 1].End).Any(c => c == '\r' || c == '\n' || c == '\u2028' || c == '\u2029') &&
+                    (In(argument + 2, ";", "}") || CIn(argument + 2, "case", "default")) &&
+                    IsLiteralRow(V(argument)))
+                {
+                    rows.Add(V(argument));
+                }
+            }
+            if (safe) query.ComposedRows.AddRange(rows.Distinct(StringComparer.Ordinal));
+        }
+    }
+
+    // Literal `Table[Column]` strings that name a column of the table a query returns in full are result-column
+    // lookups; the query returns every column of that table, so each one is part of its result.
+    void FindWholeTableResultColumns()
+    {
+        foreach (FaQuery query in ordered)
+        {
+            if (!string.Equals(query.Evidence, "StaticCandidate", StringComparison.Ordinal)) continue;
+            Match whole = WholeTableQuery.Match(query.Text);
+            if (!whole.Success) continue;
+            string table = whole.Groups["table"].Value;
+            string quoted = "'" + table + "'[";
+            string plain = table + "[";
+            List<string> references = new List<string>();
+            foreach (FaTok token in tokens)
+            {
+                if ((token.Kind != "string" && token.Kind != "template") || token.Value.IndexOf("${", StringComparison.Ordinal) >= 0 ||
+                    !token.Value.EndsWith("]", StringComparison.Ordinal)) continue;
+                string prefix = token.Value.StartsWith(quoted, StringComparison.Ordinal) ? quoted :
+                    token.Value.StartsWith(plain, StringComparison.Ordinal) ? plain : null;
+                if (prefix == null) continue;
+                string field = token.Value.Substring(prefix.Length, token.Value.Length - prefix.Length - 1);
+                if (FieldName.IsMatch(field)) references.Add(quoted + field + "]");
+            }
+            AddComposedFieldRow(query, references.Distinct(StringComparer.Ordinal).ToList());
+        }
+    }
+
+    Dictionary<string, List<FaNameDecl>> nameDeclarations;
+
+    void BuildNameDeclarations()
+    {
+        nameDeclarations = new Dictionary<string, List<FaNameDecl>>(StringComparer.Ordinal);
+        Stack<int> blocks = new Stack<int>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            FaTok token = tokens[i];
+            if (token.Kind == "punct")
+            {
+                if (token.Value == "{") blocks.Push(i);
+                else if (token.Value == "}" && blocks.Count > 0) blocks.Pop();
+                continue;
+            }
+            if (token.Kind != "word") continue;
+            string keyword = null;
+            int anchor = token.Start;
+            if (CIs(i - 1, "function") && Is(i + 1, "(")) { keyword = "function"; anchor = tokens[i - 1].Start; }
+            else if (CIn(i - 1, "const", "let", "var") && Is(i + 1, "=")) { keyword = tokens[i - 1].Value; anchor = tokens[i - 1].Start; }
+            else if (inlineDeclarators.Contains(i)) keyword = "var";
+            if (keyword == null) continue;
+            FaNameDecl declaration = new FaNameDecl { Index = i, Keyword = keyword, ScopeStart = 0, ScopeEnd = src.Length };
+            int close;
+            if (blocks.Count > 0 && punctCloseByOpen.TryGetValue(blocks.Peek(), out close))
+            {
+                declaration.ScopeStart = tokens[blocks.Peek()].Start;
+                declaration.ScopeEnd = tokens[close].End;
+            }
+            List<FaNameDecl> list;
+            if (!nameDeclarations.TryGetValue(token.Value, out list)) { list = new List<FaNameDecl>(); nameDeclarations[token.Value] = list; }
+            list.Add(declaration);
+        }
+    }
+
+    // The one declaration that governs a name at a position, or null when two could (a minified bundle reuses names).
+    FaNameDecl ResolveName(string name, int position)
+    {
+        if (nameDeclarations == null) BuildNameDeclarations();
+        List<FaNameDecl> list;
+        if (!nameDeclarations.TryGetValue(name, out list)) return null;
+        FaNameDecl best = null;
+        bool tie = false;
+        foreach (FaNameDecl declaration in list)
+        {
+            if (position < declaration.ScopeStart || position > declaration.ScopeEnd) continue;
+            int size = declaration.ScopeEnd - declaration.ScopeStart;
+            if (best == null || size < best.ScopeEnd - best.ScopeStart) { best = declaration; tie = false; }
+            else if (size == best.ScopeEnd - best.ScopeStart) tie = true;
+        }
+        if (best == null || tie) return null;
+        int bestSize = best.ScopeEnd - best.ScopeStart;
+        foreach (FaRange range in functionRanges)
+        {
+            if (range.Start <= position && position <= range.End && range.End - range.Start < bestSize &&
+                range.Parameters != null && Array.IndexOf(range.Parameters, name) >= 0) return null;
+        }
+        return best;
+    }
+
+    bool IsReassigned(string name, int declarationIndex)
+    {
+        for (int i = 1; i < tokens.Count - 1; i++)
+        {
+            if (i == declarationIndex || K(i) != "word" || !CIs(i, name) || !Is(i + 1, "=") || inlineDeclarators.Contains(i)) continue;
+            if (CIn(i - 1, "const", "let", "var", "function", ".") || K(i - 1) == "word") continue;
+            return true;
+        }
+        return false;
+    }
+
+    string SourceSpan(int start, int end)
+    {
+        int from = int.MaxValue, to = 0;
+        for (int i = start; i < end; i++)
+        {
+            from = Math.Min(from, tokens[i].Start);
+            to = Math.Max(to, tokens[i].End);
+        }
+        return from < to ? src.Substring(from, to - from) : "";
+    }
+
+    // Token range [start, end) of the only expression a function returns, or false when it can return from several places.
+    bool TryGetReturnExpression(int nameIndex, out int start, out int end, out string[] parameters)
+    {
+        start = -1;
+        end = -1;
+        parameters = null;
+        int bodyIndex;
+        if (CIs(nameIndex - 1, "function") && Is(nameIndex + 1, "("))
+        {
+            FaInlineParameters parsed = GetInlineParameters(nameIndex + 1);
+            if (parsed == null) return false;
+            parameters = parsed.Parameters;
+            bodyIndex = parsed.Close + 1;
+        }
+        else if (Is(nameIndex + 1, "=") && Is(nameIndex + 2, "("))
+        {
+            FaInlineParameters parsed = GetInlineParameters(nameIndex + 2);
+            if (parsed == null || !Is(parsed.Close + 1, "=>")) return false;
+            parameters = parsed.Parameters;
+            bodyIndex = parsed.Close + 2;
+        }
+        else if (Is(nameIndex + 1, "=") && K(nameIndex + 2) == "word" && Is(nameIndex + 3, "=>"))
+        {
+            parameters = new string[] { V(nameIndex + 2) };
+            bodyIndex = nameIndex + 4;
+        }
+        else return false;
+        if (bodyIndex >= tokens.Count) return false;
+        if (!Is(bodyIndex, "{"))
+        {
+            start = bodyIndex;
+            end = ExpressionBodyEnd(bodyIndex) + 1;
+            return end > start && end <= tokens.Count;
+        }
+        int close = FindClose(bodyIndex);
+        if (close < 0) return false;
+        int returnIndex = -1;
+        for (int i = bodyIndex + 1; i < close; i++)
+        {
+            if (K(i) != "word" || !CIs(i, "return")) continue;
+            if (returnIndex >= 0) return false;
+            returnIndex = i;
+        }
+        if (returnIndex < 0) return false;
+        int level = 0;
+        int cursor = returnIndex + 1;
+        while (cursor < close)
+        {
+            if (K(cursor) == "punct")
+            {
+                if (In(cursor, "(", "[", "{")) level++;
+                else if (In(cursor, ")", "]", "}")) level--;
+                else if (Is(cursor, ";") && level == 0) break;
+            }
+            cursor++;
+        }
+        start = returnIndex + 1;
+        end = cursor;
+        return end > start;
+    }
+
+    // Functions that hand back their first parameter after replacing literal placeholders, like `e=>e.replace("/*X*/", y)`.
+    // The search starts at the few `.replace("literal", ...)` calls and works outward to the function that owns the receiver.
+    List<FaFillWrapper> FindFillWrappers()
+    {
+        List<FaFillWrapper> found = new List<FaFillWrapper>();
+        HashSet<int> tried = new HashSet<int>();
+        for (int i = 3; i < tokens.Count - 3; i++)
+        {
+            if (K(i) != "word" || !(CIs(i, "replace") || CIs(i, "replaceAll")) || !Is(i - 1, ".") || K(i - 2) != "word" || !Is(i + 1, "(")) continue;
+            int literal = FindInlineLiteral(i + 1);
+            if (literal < 0 || V(literal).IndexOf("${", StringComparison.Ordinal) >= 0) continue;
+            string receiver = V(i - 2);
+            int nameIndex = -1;
+            FaRange owner = FunctionAt(tokens[i].Start);
+            if (owner != null && owner.Parameters != null && owner.Parameters.Length > 0 && owner.Parameters[0] == receiver)
+            {
+                if (CIs(owner.ParameterOpen - 2, "function")) nameIndex = owner.ParameterOpen - 1;
+                else if (Is(owner.ParameterOpen - 1, "=")) nameIndex = owner.ParameterOpen - 2;
+            }
+            if (nameIndex < 0 && Is(i - 3, "=>"))
+            {
+                if (K(i - 4) == "word" && CIs(i - 4, receiver) && Is(i - 5, "=")) nameIndex = i - 6;
+                else if (Is(i - 4, ")") && CIs(i - 5, receiver) && Is(i - 6, "(") && Is(i - 7, "=")) nameIndex = i - 8;
+            }
+            if (nameIndex < 0 || K(nameIndex) != "word" || !tried.Add(nameIndex)) continue;
+            int start, end;
+            string[] parameters;
+            if (!TryGetReturnExpression(nameIndex, out start, out end, out parameters) || parameters.Length == 0 || parameters[0].Length == 0) continue;
+            List<string[]> chain = FaTemplateExpander.ReplaceChain(SourceSpan(start, end), parameters[0]);
+            if (chain == null) continue;
+            found.Add(new FaFillWrapper { Name = V(nameIndex), NameIndex = nameIndex, ExpressionPosition = tokens[start].Start, Fills = chain });
+        }
+        return found;
+    }
+
+    // The query template that a constant holds, when the name is declared once for it and never reassigned.
+    FaQuery ResolveQueryConstant(string name, int position, Dictionary<int, FaQuery> queriesByStart)
+    {
+        FaNameDecl declaration = ResolveName(name, position);
+        if (declaration == null || !FaPs.CIn(declaration.Keyword, "const", "let", "var") || !Is(declaration.Index + 1, "=") ||
+            IsReassigned(name, declaration.Index)) return null;
+        int literal = FindInlineLiteral(declaration.Index + 1);
+        FaQuery query;
+        if (literal < 0 || !TestInlineLiteralEnd(literal + 1) || !queriesByStart.TryGetValue(tokens[literal].Start, out query)) return null;
+        return query;
+    }
+
+    // A query handed to a function that fills its literal placeholders gains the references the fill always contains.
+    void FindFilledPlaceholders()
+    {
+        Dictionary<int, FaQuery> queriesByStart = new Dictionary<int, FaQuery>();
+        foreach (FaQuery query in ordered)
+        {
+            if (string.Equals(query.Evidence, "StaticCandidate", StringComparison.Ordinal) && !queriesByStart.ContainsKey(query.Start)) queriesByStart.Add(query.Start, query);
+        }
+        if (queriesByStart.Count == 0) return;
+        Dictionary<string, List<FaFillWrapper>> wrappers = new Dictionary<string, List<FaFillWrapper>>(StringComparer.Ordinal);
+        foreach (FaFillWrapper wrapper in FindFillWrappers())
+        {
+            List<FaFillWrapper> list;
+            if (!wrappers.TryGetValue(wrapper.Name, out list)) { list = new List<FaFillWrapper>(); wrappers[wrapper.Name] = list; }
+            list.Add(wrapper);
+        }
+        if (wrappers.Count == 0) return;
+        for (int i = 1; i < tokens.Count - 3; i++)
+        {
+            List<FaFillWrapper> candidates;
+            if (K(i) != "word" || !Is(i + 1, "(") || CIn(i - 1, ".", "function", "new") || !wrappers.TryGetValue(V(i), out candidates)) continue;
+            FaNameDecl target = ResolveName(V(i), tokens[i].Start);
+            FaFillWrapper wrapper = target == null ? null : candidates.FirstOrDefault(w => w.NameIndex == target.Index);
+            int argument = i + 2;
+            if (wrapper == null || K(argument) != "word" || !In(argument + 1, ",", ")")) continue;
+            FaQuery query = ResolveQueryConstant(V(argument), tokens[argument].Start, queriesByStart);
+            if (query == null) continue;
+            foreach (string[] fill in wrapper.Fills)
+            {
+                if (query.Text.IndexOf(fill[0], StringComparison.Ordinal) < 0) continue;
+                AddComposedFieldRow(query, FilledReferences(fill[1], wrapper.ExpressionPosition));
+            }
+        }
+    }
+
+    List<string> FilledReferences(string expression, int position)
+    {
+        List<string> references = new List<string>();
+        string text = expression.Trim();
+        Match trimmed = Regex.Match(text, @"^([A-Za-z_$][\w$]*)\.trim\(\)$", RegexOptions.CultureInvariant);
+        Match call = HelperCall.Match(text);
+        if (text.Length >= 2 && text[0] == '`' && text[text.Length - 1] == '`')
+        {
+            CollectFilledReferences(TrimmedName.Replace(text.Substring(1, text.Length - 2), name => "${" + name.Groups[1].Value + "}"), position, references);
+        }
+        else if (SingleName.IsMatch(text)) CollectFilledReferences("${" + text + "}", position, references);
+        else if (trimmed.Success) CollectFilledReferences("${" + trimmed.Groups[1].Value + "}", position, references);
+        else if (call.Success && IsSingleCall(text))
+        {
+            FaNameDecl declaration = ResolveName(call.Groups["name"].Value, position);
+            int start, end;
+            string[] parameters;
+            if (declaration == null || !TryGetReturnExpression(declaration.Index, out start, out end, out parameters)) return references;
+            if (Is(start, "["))
+            {
+                int close = FindClose(start);
+                if (close < 0 || close >= end) return references;
+                int cursor = start;
+                while (cursor < close)
+                {
+                    int comma = cursor + 1;
+                    while (comma < close && !(K(comma) == "punct" && Is(comma, ",")))
+                    {
+                        if (K(comma) == "punct" && In(comma, "(", "[", "{"))
+                        {
+                            int nested = FindClose(comma);
+                            if (nested < 0) return references;
+                            comma = nested + 1;
+                        }
+                        else comma++;
+                    }
+                    int literal = FindInlineLiteral(cursor);
+                    if (literal >= 0 && literal == comma - 1 && literal < close) CollectFilledReferences(V(literal), tokens[literal].Start, references);
+                    cursor = comma;
+                }
+            }
+            else
+            {
+                int literal = FindInlineLiteral(start - 1);
+                if (literal >= 0 && literal == end - 1) CollectFilledReferences(V(literal), tokens[literal].Start, references);
+            }
+        }
+        return references.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    // Expands what can be known statically, drops every interpolation that remains (it may be conditional), and keeps
+    // the quoted-table field references of the DAX that is left.
+    // The shared expander only reads quote-delimited literal arguments, and bundles often pass simple template strings.
+    static string QuoteLiteralArguments(string text)
+    {
+        return QuotedTemplateArgument.Replace(text, "(\"$1\")");
+    }
+
+    void CollectFilledReferences(string text, int position, List<string> references)
+    {
+        FaTemplateResult expanded = FaTemplateExpander.Expand(QuoteLiteralArguments(text), position, inlineBindings);
+        string resolved = expanded.Failed ? text : expanded.Text;
+        resolved = Regex.Replace(resolved, @"\$\{\s*([A-Za-z_$][\w$]*)\s*\}", delegate(Match name) { return ExpandHelperConstant(name.Groups[1].Value, position) ?? name.Value; });
+        string stripped = FaTemplateExpander.StripInterpolations(resolved);
+        if (stripped == null) return;
+        List<string> pieces = DaxCompositionTokens.Matches(stripped).Cast<Match>().Select(m => m.Value).ToList();
+        for (int i = 0; i + 1 < pieces.Count; i++)
+        {
+            string table = pieces[i];
+            string field = pieces[i + 1];
+            if (table.Length < 3 || table[0] != '\'' || table[table.Length - 1] != '\'' || table.IndexOf('\u0001') >= 0 ||
+                field.Length < 3 || field[0] != '[' || field[field.Length - 1] != ']' || field.IndexOf('\u0001') >= 0 ||
+                !FieldName.IsMatch(field.Substring(1, field.Length - 2))) continue;
+            references.Add(table + field);
+        }
+    }
+
+    // `const Op = Dp("Original Support Channel")`: a constant that is one helper call with a literal argument.
+    string ExpandHelperConstant(string name, int position)
+    {
+        FaNameDecl declaration = ResolveName(name, position);
+        if (declaration == null || !FaPs.CIn(declaration.Keyword, "const", "let", "var") || !Is(declaration.Index + 1, "=") ||
+            K(declaration.Index + 2) != "word" || !Is(declaration.Index + 3, "(") || IsReassigned(name, declaration.Index)) return null;
+        int close = FindClose(declaration.Index + 3);
+        if (close < 0 || !In(close + 1, ",", ";", "}")) return null;
+        Match helper = HelperConstant.Match(SourceSpan(declaration.Index + 2, close + 1));
+        if (!helper.Success) return null;
+        FaTemplateResult expanded = FaTemplateExpander.Expand("${" + QuoteLiteralArguments(helper.Value) + "}", tokens[declaration.Index].Start, inlineBindings);
+        return expanded.Failed || expanded.Text.IndexOf("${", StringComparison.Ordinal) >= 0 ? null : expanded.Text;
+    }
+
+    List<string> ReadProjectionFields(string name, int position)
+    {
+        List<string> empty = new List<string>();
+        int site = -1;
+        // Every use must be a recognized read. A second declaration, mutation or escape invalidates the proof.
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (K(i) != "word" || !CIs(i, name)) continue;
+            int block;
+            if (compositionDeclarations.TryGetValue(i, out block) && Is(i + 2, "["))
+            {
+                if (site >= 0 || block >= 0 || tokens[i].Start >= position) return empty;
+                site = i;
+            }
+            else
+            {
+                int close = FindClose(i + 3);
+                if (!Is(i + 1, ".") || !CIs(i + 2, "map") || !Is(i + 3, "(") || close < 0) return empty;
+                int joinEnd = Is(close + 1, ".") && CIs(close + 2, "join") && Is(close + 3, "(") ? FindClose(close + 3) : -1;
+                if (!(joinEnd >= 0 && ColumnProjection.IsMatch(src.Substring(tokens[i].Start, tokens[joinEnd].End - tokens[i].Start))) &&
+                    !ReadOnlyLabelMap.IsMatch(src.Substring(tokens[i + 3].End, tokens[close].Start - tokens[i + 3].End).Trim())) return empty;
+            }
+        }
+        if (site < 0) return empty;
+        int end = FindClose(site + 2);
+        if (end < 0 || !In(end + 1, ",", ";", "}")) return empty;
+        List<string> fields = new List<string>();
+        int cursor = site + 3;
+        while (Is(cursor, "{"))
+        {
+            cursor++;
+            string field = null;
+            HashSet<string> keys = new HashSet<string>(StringComparer.Ordinal);
+            while ((K(cursor) == "word" || K(cursor) == "string") && Is(cursor + 1, ":") && K(cursor + 2) == "string")
+            {
+                string key = V(cursor);
+                if (!keys.Add(key)) return empty;
+                if (key == "field") field = V(cursor + 2);
+                cursor += 3;
+                if (!Is(cursor, ",")) break;
+                cursor++;
+            }
+            if (!Is(cursor, "}") || !keys.Contains("label") || string.IsNullOrEmpty(field) || field.IndexOfAny(new[] { '[', ']', '\r', '\n' }) >= 0) return empty;
+            fields.Add(field);
+            cursor++;
+            if (!Is(cursor, ",")) break;
+            cursor++;
+        }
+        return cursor == end ? fields : empty;
     }
 
     List<int> aliasSites = new List<int>();
@@ -3286,6 +3943,7 @@ static class FabricAppExtractor
         json["text"] = query.Text;
         json["expressions"] = new JArray(query.Expressions.ToArray());
         json["valueExpressions"] = new JArray(query.ValueExpressions.Where(v => query.Expressions.Any(e => e == v || e.Contains("${" + v + "}"))).ToArray());
+        if (query.ComposedRows.Count > 0) json["composedRows"] = new JArray(query.ComposedRows.ToArray());
         json["connectionAliases"] = new JArray(query.ConnectionAliases.ToArray());
         json["unexpandedSource"] = query.UnexpandedSource;
         json["start"] = query.Start;

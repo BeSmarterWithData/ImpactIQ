@@ -1152,6 +1152,10 @@ if ($env:IMPACTIQ_ALLOW_MULTIPLE -ne '1' -and -not (Enter-GuiSingleInstance)) {
         }
         catch { }
     }
+    # A reused window must acknowledge the launch too, or the batch file falls through to opening the template.
+    if ($env:IMPACTIQ_GUI_READY_FILE) {
+        Set-Content -LiteralPath $env:IMPACTIQ_GUI_READY_FILE -Value 'ready' -Encoding Ascii -ErrorAction Stop
+    }
     $window.Close()
     return
 }

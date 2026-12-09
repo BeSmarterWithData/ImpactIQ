@@ -2282,7 +2282,8 @@ $fabricItemsRenameMap = @{
 
 function Get-FabricDataAgentInventory {
     param(
-        [AllowEmptyCollection()][object[]]$Workspaces
+        [AllowEmptyCollection()][object[]]$Workspaces,
+        [switch]$ShowScanProgress
     )
 
     $ErrorActionPreference = 'Stop'
@@ -2290,6 +2291,9 @@ function Get-FabricDataAgentInventory {
     $failures = @()
     if ($Workspaces.Count -eq 0) { return @() }
     foreach ($workspace in $Workspaces) {
+        if ($ShowScanProgress) {
+            Write-Host "[INFO] Scanning $($workspace.name) for Data Agents..."
+        }
         try {
             $url = "$($global:PowerBIEndpoints.FabricApiPrefix)/v1/workspaces/$($workspace.id)/items?type=DataAgent"
             foreach ($agent in (Invoke-FabricPagedGet -Url $url)) {
@@ -4416,6 +4420,9 @@ if ($runMode -eq 'FabricApps') {
         $appChoices = @()
         $appDiscoveryFailures = @()
         foreach ($ws in $appWorkspacesToScan) {
+            if ($appScope -eq 'All') {
+                Write-Host "[INFO] Scanning $($ws.name) for Fabric Apps..."
+            }
             try {
                 $url = "$($global:PowerBIEndpoints.FabricApiPrefix)/v1/workspaces/$($ws.id)/items?type=AppBackend"
                 foreach ($app in (Invoke-FabricPagedGet -Url $url)) {
@@ -4525,7 +4532,7 @@ if ($runMode -eq 'FabricApps') {
         }
     }
     $agentChoices = @()
-    foreach ($entry in (Get-FabricDataAgentInventory -Workspaces $agentWorkspacesToScan)) {
+    foreach ($entry in (Get-FabricDataAgentInventory -Workspaces $agentWorkspacesToScan -ShowScanProgress:($agentScope -eq 'All'))) {
         $agentChoices += [PSCustomObject]@{
             DatasetId = "$($entry.WorkspaceId)|$($entry.Agent.id)"
             DatasetName = $entry.Agent.displayName
@@ -4629,11 +4636,11 @@ if ($runMode -eq 'FabricApps') {
         # ---- Fetch reports from the chosen workspaces ----
         Write-Host "[INFO] Fetching reports for selection..."
         $allReportsForPicker = @()
-        $wsCount = 0
         $wsTotal = @($workspacesToScan).Count
         foreach ($ws in $workspacesToScan) {
-            $wsCount++
-            Write-Host "`r[INFO] Scanning workspace $wsCount of $($wsTotal): $($ws.name)" -NoNewline
+            if ($reportScope -eq 'All') {
+                Write-Host "[INFO] Scanning $($ws.name) for Reports..."
+            }
             $reportsUrl = "$($global:PowerBIEndpoints.ApiPrefix)/v1.0/myorg/groups/$($ws.id)/reports"
             try {
                 $reportsResp = Invoke-ImpactIQRestMethod -Method GET -Url $reportsUrl | ConvertFrom-Json
@@ -4754,11 +4761,11 @@ if ($runMode -eq 'FabricApps') {
         # ---- Fetch models (datasets) from the chosen workspaces ----
         Write-Host "[INFO] Fetching models for selection..."
         $allModelsForPicker = @()
-        $wsCount = 0
         $wsTotal = @($workspacesToScan).Count
         foreach ($ws in $workspacesToScan) {
-            $wsCount++
-            Write-Host "`r[INFO] Scanning workspace $wsCount of $($wsTotal): $($ws.name)" -NoNewline
+            if ($modelScope -eq 'All') {
+                Write-Host "[INFO] Scanning $($ws.name) for Models..."
+            }
             $datasetsUrl = "$($global:PowerBIEndpoints.ApiPrefix)/v1.0/myorg/groups/$($ws.id)/datasets"
             try {
                 $datasetsResp = Invoke-ImpactIQRestMethod -Method GET -Url $datasetsUrl | ConvertFrom-Json
@@ -4809,11 +4816,10 @@ if ($runMode -eq 'FabricApps') {
             $neededWorkspaceIds += $mdl.WorkspaceId
         }
 
-        $wsCount = 0
-        $wsTotal = @($workspacesResponse.value).Count
         foreach ($ws in $workspacesResponse.value) {
-            $wsCount++
-            Write-Host "`r[INFO] Scanning workspace $wsCount of $($wsTotal): $($ws.name)" -NoNewline
+            if ($modelScope -eq 'All') {
+                Write-Host "[INFO] Scanning $($ws.name) for Reports connected to selected Models..."
+            }
             $reportsUrl = "$($global:PowerBIEndpoints.ApiPrefix)/v1.0/myorg/groups/$($ws.id)/reports"
             try {
                 $reportsResp = Invoke-ImpactIQRestMethod -Method GET -Url $reportsUrl | ConvertFrom-Json

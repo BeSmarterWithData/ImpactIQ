@@ -383,6 +383,7 @@ function Get-GuiActivity {
     param([string]$Line)
     $text = $Line.Trim()
     if ($text -match '^\[STEP\] (?<step>.+)$') { return $Matches['step'] }
+    if ($text -match '^\[INFO\] (?<scan>Scanning .+ for (Reports|Models|Data Agents|Fabric Apps|Reports connected to selected Models)\.\.\.)$') { return $Matches['scan'] }
     if ($text -match '^\*\*Exporting (?<model>.+)\*\*$') { return "Backing up model: $($Matches['model'])" }
     if ($text -match '^Workspace \[(?<ws>.+?)\] (?<phase>.+?) extraction process started') { return "Reading $($Matches['phase']) - $($Matches['ws'])" }
     switch -Regex ($text) {

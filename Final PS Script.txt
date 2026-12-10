@@ -2430,6 +2430,31 @@ function Expand-FabricAppFrontend {
         [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $destination)
         Remove-Item -LiteralPath $archivePath -Force -ErrorAction Stop
     }
+    # Backend functions can run DAX too. Dependency folders are not app code, so they are not extracted.
+    $archivePath = Join-Path $FilesRoot 'functions\functions-app.zip'
+    if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        $destination = [IO.Path]::GetFullPath((Join-Path $FilesRoot 'functions\functions-app'))
+        $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
+        try {
+            foreach ($entry in $archive.Entries) {
+                if (-not $entry.Name -or $entry.FullName -match '(?i)(?:^|/)node_modules/' -or $entry.FullName -notmatch '(?i)\.(?:m)?js$') { continue }
+                $target = [IO.Path]::GetFullPath((Join-Path $destination $entry.FullName))
+                if (-not $target.StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe backend archive entry '$($entry.FullName)'." }
+                $null = New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+            }
+        }
+        finally { $archive.Dispose() }
+    }
+}
+
+function Get-FabricAppBackendRoot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$BackupPath)
+
+    $root = Join-Path $BackupPath 'functions\functions-app'
+    if (Test-Path -LiteralPath $root -PathType Container) { $root }
 }
 
 function Get-FabricAppBackupPath {
@@ -2452,7 +2477,10 @@ function Get-FabricAppBackupPath {
 
 function Get-FabricAppConfiguredModels {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$BackupPath)
+    param(
+        [Parameter(Mandatory)][string]$BackupPath,
+        [AllowEmptyCollection()][Collections.Generic.HashSet[string]]$ConnectorAliases
+    )
 
     $ErrorActionPreference = 'Stop'
     function Read-ConnectorScalar([string]$Value) {
@@ -2479,7 +2507,7 @@ function Get-FabricAppConfiguredModels {
             $headerValue = ($Matches.value -replace '\s+#.*$', '').Trim()
         }
     }
-    if ($header -lt 0) { throw "No connectors section was found in '$path'." }
+    if ($header -lt 0) { return @() }
     if ($headerValue -and $headerValue -ne '{}' -and -not $headerValue.StartsWith('#')) {
         throw 'Unsupported connectors section. Expected an indented mapping.'
     }
@@ -2535,6 +2563,7 @@ function Get-FabricAppConfiguredModels {
     }
     foreach ($connector in $connectors) {
         if (-not $connector.Type) { throw "Connector '$($connector.Alias)' has no explicit connector type." }
+        if ($null -ne $ConnectorAliases) { [void]$ConnectorAliases.Add($connector.Alias) }
         if ($connector.Type -cne 'fabric-semanticmodel') { continue }
         $modelId = [guid]::Empty
         $workspaceId = [guid]::Empty
@@ -2554,14 +2583,24 @@ function Get-FabricAppConnectionSnapshot {
     [CmdletBinding()]
     param(
         [AllowEmptyCollection()][object[]]$Items = @(),
-        [Parameter(Mandatory)][hashtable]$BackupPaths
+        [Parameter(Mandatory)][hashtable]$BackupPaths,
+        [Parameter(Mandatory)][string]$TabularEditorPath,
+        [Parameter(Mandatory)][string]$BlankModelPath,
+        [Parameter(Mandatory)][string]$ExtractScriptPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory
     )
 
     $snapshot = @{}
+    $requests = [Collections.Generic.List[object]]::new()
     foreach ($app in @($Items | Where-Object { $_.FabricItemType -eq 'AppBackend' })) {
         $key = "$($app.WorkspaceId)|$($app.FabricItemID)"
         if ($snapshot.ContainsKey($key)) { continue }
-        $entry = [PSCustomObject]@{ Models = @(); Error = ''; BackupPath = [string]$BackupPaths[$key] }
+        $entry = [PSCustomObject]@{
+            Models = @(); Error = ''; BackupPath = [string]$BackupPaths[$key]; Extract = $null
+            BackendExtract = $null; BackendAliasMap = @{}
+            UnmappedAliases = @()
+            ConnectorAliases = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        }
         $snapshot[$key] = $entry
         if (-not $entry.BackupPath) {
             $entry.Error = 'The app definition backup did not complete in this run.'
@@ -2569,14 +2608,137 @@ function Get-FabricAppConnectionSnapshot {
             continue
         }
         try {
-            $entry.Models = @(Get-FabricAppConfiguredModels -BackupPath $entry.BackupPath -ErrorAction Stop)
+            $entry.Models = @(Get-FabricAppConfiguredModels -BackupPath $entry.BackupPath -ConnectorAliases $entry.ConnectorAliases -ErrorAction Stop)
+            $entry.UnmappedAliases = @($entry.ConnectorAliases | Where-Object { $_ -notin $entry.Models.connectionAlias })
         }
         catch {
             $entry.Error = $_.Exception.Message
             Write-Warning "Fabric App '$($app.FabricItemName)' model connection discovery failed: $($entry.Error)" -WarningAction Continue
         }
+        $frontendRoot = Get-FabricAppFrontendRoot -BackupPath $entry.BackupPath
+        if ($frontendRoot) {
+            $requests.Add([PSCustomObject]@{ Key = $key; AppKey = $key; Kind = 'Frontend'; AppName = $app.FabricItemName; FrontendRoot = $frontendRoot; MaxAssets = 64 })
+        }
+        else {
+            $entry.Extract = @{ error = "No extracted frontend exists in app backup '$($entry.BackupPath)'." }
+        }
+        $backendRoot = Get-FabricAppBackendRoot -BackupPath $entry.BackupPath
+        if ($backendRoot) {
+            $requests.Add([PSCustomObject]@{ Key = "$key|backend"; AppKey = $key; Kind = 'Backend'; AppName = $app.FabricItemName; FrontendRoot = $backendRoot; MaxAssets = 64 })
+        }
+    }
+    if ($requests.Count -gt 0) {
+        Write-Host "[INFO] Inspecting saved Fabric App scripts and model connections for $($requests.Count) app(s)..."
+        try {
+            $results = Invoke-FabricAppExtract -Requests ($requests.ToArray()) -TabularEditorPath $TabularEditorPath -BlankModelPath $BlankModelPath -ScriptPath $ExtractScriptPath -WorkingDirectory $WorkingDirectory -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Fabric App script parsing failed: $($_.Exception.Message)" -WarningAction Continue
+            foreach ($request in $requests) { if ($request.Kind -eq 'Frontend') { $snapshot[$request.AppKey].Extract = @{ error = $_.Exception.Message } } }
+            return $snapshot
+        }
+        foreach ($request in @($requests | Where-Object { $_.Kind -eq 'Frontend' })) {
+            $entry = $snapshot[$request.AppKey]
+            $entry.Extract = $results[$request.Key]
+            if (-not $entry.Extract) { $entry.Extract = @{ error = 'Tabular Editor returned no result for this app.' } }
+            if ($entry.Error -or $entry.Extract['error']) { continue }
+            foreach ($group in @($entry.Extract['modelMappings'] | Where-Object {
+                $_ -and -not $entry.ConnectorAliases.Contains($_['connectionAlias'])
+            } | Group-Object { $_['connectionAlias'] })) {
+                $targets = @($group.Group | Group-Object { $_['modelWorkspaceId'] + '/' + $_['modelId'] })
+                if ($targets.Count -ne 1) {
+                    $message = "Conflicting frontend model targets for connector '$($group.Name)'; the alias was left unresolved."
+                    $entry.Error = (@($entry.Error, $message) | Where-Object { $_ }) -join ' '
+                    $entry.UnmappedAliases += $group.Name
+                    Write-Warning "Fabric App '$($request.AppName)': $message" -WarningAction Continue
+                    continue
+                }
+                $mapping = $targets[0].Group[0]
+                $entry.Models += [PSCustomObject]@{
+                    connectionAlias = $mapping['connectionAlias']
+                    modelWorkspaceId = $mapping['modelWorkspaceId']
+                    modelId = $mapping['modelId']
+                    evidence = 'SavedFrontendConfiguration'
+                }
+            }
+        }
+        foreach ($request in @($requests | Where-Object { $_.Kind -eq 'Backend' })) {
+            $entry = $snapshot[$request.AppKey]
+            $backend = $results[$request.Key]
+            if (-not $backend -or $backend['error']) {
+                Write-Warning "Fabric App '$($request.AppName)' backend scripts could not be inspected: $(if ($backend) { $backend['error'] } else { 'no result' })" -WarningAction Continue
+                continue
+            }
+            $entry.BackendExtract = $backend
+            foreach ($group in @($backend['modelMappings'] | Where-Object { $_ -and -not $entry.ConnectorAliases.Contains($_['connectionAlias']) } | Group-Object { $_['connectionAlias'] })) {
+                $targets = @($group.Group | Group-Object { $_['modelWorkspaceId'] + '/' + $_['modelId'] })
+                if ($targets.Count -ne 1) { continue }
+                $mapping = $targets[0].Group[0]
+                $existing = @($entry.Models | Where-Object { $_.connectionAlias -ceq $group.Name })
+                $sameTarget = @($existing | Where-Object { $_.modelId -ieq $mapping['modelId'] -and $_.modelWorkspaceId -ieq $mapping['modelWorkspaceId'] })
+                if ($sameTarget.Count -gt 0) { continue }
+                $alias = $group.Name
+                if ($existing.Count -gt 0) {
+                    # The backend routes this alias to a different model than the frontend does; keep both visible.
+                    $alias = "$($group.Name) (backend)"
+                    $entry.BackendAliasMap[$group.Name] = $alias
+                    Write-Warning "Fabric App '$($request.AppName)': backend connection '$($group.Name)' targets model $($mapping['modelId']), which differs from its frontend model; the backend queries are listed under '$alias'." -WarningAction Continue
+                }
+                $entry.Models += [PSCustomObject]@{
+                    connectionAlias = $alias
+                    modelWorkspaceId = $mapping['modelWorkspaceId']
+                    modelId = $mapping['modelId']
+                    evidence = 'SavedBackendConfiguration'
+                }
+            }
+        }
     }
     return $snapshot
+}
+
+# Models an app uses can live in workspaces outside the selected scope. They are looked up by their exact IDs so the
+# app's queries can be tied to model objects.
+function Get-FabricAppReferencedModelInventory {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]$Captures = @{},
+        [AllowEmptyCollection()][object[]]$KnownDatasets = @(),
+        [AllowEmptyCollection()][object[]]$AccessibleWorkspaces = @(),
+        [Parameter(Mandatory)][string]$ApiPrefix,
+        [Parameter(Mandatory)]$DatasetRenameMap,
+        [Parameter(Mandatory)]$WorkspaceRenameMap
+    )
+
+    $known = @{}
+    foreach ($dataset in $KnownDatasets) { $known[("$($dataset.WorkspaceId)|$($dataset.DatasetId)").ToLowerInvariant()] = $true }
+    $targets = [ordered]@{}
+    foreach ($capture in @($Captures.Values)) {
+        foreach ($model in @($capture.Models)) {
+            if (-not $model.ModelId -or -not $model.ModelWorkspaceId) { continue }
+            $key = ("$($model.ModelWorkspaceId)|$($model.ModelId)").ToLowerInvariant()
+            if (-not $known.ContainsKey($key)) { $targets[$key] = $model }
+        }
+    }
+    $datasets = [Collections.Generic.List[object]]::new()
+    $workspaces = [Collections.Generic.List[object]]::new()
+    foreach ($model in $targets.Values) {
+        $workspace = @($AccessibleWorkspaces | Where-Object { $_.id -eq $model.ModelWorkspaceId }) | Select-Object -First 1
+        if (-not $workspace) {
+            Write-Host "[WARN] App model $($model.ModelId) is in workspace $($model.ModelWorkspaceId), which this account cannot access; its dependencies cannot be resolved." -ForegroundColor Yellow
+            continue
+        }
+        $dataset = Get-ImpactIQMetadata -Url "$ApiPrefix/v1.0/myorg/groups/$($workspace.id)/datasets/$($model.ModelId)" -Context "App model '$($model.ModelId)' in workspace '$($workspace.name)'"
+        if (-not $dataset -or -not $dataset.id) { continue }
+        Write-Host "[INFO] Adding app model '$($dataset.name)' from workspace '$($workspace.name)' for query dependency matching."
+        $renamed = Rename-Properties -object $dataset -renameMap $DatasetRenameMap
+        $renamed | Add-Member -NotePropertyName WorkspaceId -NotePropertyValue $workspace.id -Force
+        $renamed | Add-Member -NotePropertyName WorkspaceName -NotePropertyValue $workspace.name -Force
+        $datasets.Add($renamed)
+        if (-not @($workspaces | Where-Object { $_.WorkspaceId -eq $workspace.id })) {
+            $workspaces.Add((Rename-Properties -object $workspace -renameMap $WorkspaceRenameMap))
+        }
+    }
+    [PSCustomObject]@{ Datasets = @($datasets.ToArray()); Workspaces = @($workspaces.ToArray()) }
 }
 
 function Export-FabricAppBackups {
@@ -2585,12 +2747,17 @@ function Export-FabricAppBackups {
         [AllowEmptyCollection()][object[]]$Items = @(),
         [Parameter(Mandatory)][string]$BaseFolderPath,
         [Parameter(Mandatory)][ValidatePattern('^\d{4}-\d{2}-\d{2}$')][string]$ReportDate,
-        [hashtable]$BackupPaths = @{}
+        [hashtable]$BackupPaths = @{},
+        [switch]$BeforeCollection
     )
 
     $ErrorActionPreference = 'Stop'
     $BackupPaths.Clear()
     $apps = @($Items | Where-Object { $_.FabricItemType -eq 'AppBackend' })
+    if ($apps.Count -gt 0) {
+        if ($BeforeCollection) { Write-Host '[STEP] Backing up selected Fabric Apps...' }
+        else { Write-Host '[STEP] Backing up Fabric Apps...' }
+    }
     $backupRoot = Join-Path (Join-Path $BaseFolderPath 'Fabric App Backups') $ReportDate
     if (Test-Path -LiteralPath $backupRoot) {
         Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction Stop
@@ -2603,6 +2770,7 @@ function Export-FabricAppBackups {
             $workspaceId = ([guid]$app.WorkspaceId).ToString()
             $appId = ([guid]$app.FabricItemID).ToString()
             if (-not $seen.Add("$workspaceId|$appId")) { continue }
+            Write-Host "[INFO] Backing up Fabric App: $($app.WorkspaceName) ~ $($app.FabricItemName)"
             $url = "$($global:PowerBIEndpoints.FabricApiPrefix)/v1/workspaces/$workspaceId/items/$appId/getDefinition"
             $result = Get-FabricItemDefinition -DefinitionUrl $url -AccessToken (Get-FabricAccessToken) -ErrorAction Stop
             $stagePath = Join-Path $backupRoot ('.partial-' + [guid]::NewGuid().ToString('N'))
@@ -2810,10 +2978,13 @@ function Get-FabricAppDaxCapture {
         [Parameter(Mandatory)][string]$BackupPath,
         [switch]$BackupFailed,
         [Parameter(Mandatory)]$Extract,
+        $BackendExtract = $null,
+        [hashtable]$BackendAliasMap = @{},
         [string]$Environment = 'Public',
         [AllowEmptyCollection()][object[]]$Datasets = @(),
         [AllowEmptyCollection()][object[]]$Workspaces = @(),
         [AllowEmptyCollection()][object[]]$ConfiguredModels = @(),
+        [AllowEmptyCollection()][string[]]$UnmappedAliases = @(),
         [string]$ModelMappingError = ''
     )
 
@@ -2849,7 +3020,16 @@ function Get-FabricAppDaxCapture {
         foreach ($message in @($Extract['messages'])) { Write-FabricAppLog INFO "Fabric App '$AppName': $message" }
         foreach ($warning in @($Extract['warnings'])) { Write-FabricAppLog WARN "Fabric App '$AppName' $warning" }
         Write-FabricAppLog INFO ("Fabric App '{0}' timing: {1} saved script(s), {2:N0} KB; local read {3:N1}s; parsing {4:N1}s; cross-file linking {5:N1}s; {6} script(s) skipped by the DAX prefilter." -f $AppName, $assetCount, ([double]$Extract['scriptChars'] / 1KB), [double]$Extract['readSeconds'], [double]$Extract['parseSeconds'], [double]$Extract['linkSeconds'], [int]$Extract['filteredAssets'])
-        foreach ($asset in @($Extract['assets'])) {
+        $assetSources = [Collections.Generic.List[object]]::new()
+        foreach ($frontendAsset in @($Extract['assets'])) { $assetSources.Add(@{ Asset = $frontendAsset; Backend = $false }) }
+        if ($BackendExtract -and -not $BackendExtract['error']) {
+            $assetCount += [int]$BackendExtract['assetCount']
+            $failedAssets += [int]$BackendExtract['failedAssets']
+            foreach ($warning in @($BackendExtract['warnings'])) { Write-FabricAppLog WARN "Fabric App '$AppName' backend $warning" }
+            foreach ($backendAsset in @($BackendExtract['assets'])) { $assetSources.Add(@{ Asset = $backendAsset; Backend = $true }) }
+        }
+        foreach ($assetSource in $assetSources) {
+            $asset = $assetSource.Asset
             try {
                 $constants = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
                 foreach ($name in $asset['constants'].Keys) { $constants[[string]$name] = [string]$asset['constants'][$name] }
@@ -2862,12 +3042,13 @@ function Get-FabricAppDaxCapture {
                             expressions = @($query['expressions'])
                             valueExpressions = @($query['valueExpressions'])
                             composedRows = @($query['composedRows'])
-                            connectionAliases = @($query['connectionAliases'])
+                            connectionAliases = @($query['connectionAliases'] | ForEach-Object { if ($assetSource.Backend -and $BackendAliasMap.ContainsKey([string]$_)) { $BackendAliasMap[[string]$_] } else { $_ } })
                             unexpandedSource = [string]$query['unexpandedSource']
                         }
                     })
                     constants = $constants
                     fieldCatalog = @($asset['fieldCatalog'])
+                    columnAliases = @($asset['columnAliases'])
                 }
                 foreach ($row in @(ConvertTo-FabricAppQueryRows -Catalog $catalog -WorkspaceId $WorkspaceId -WorkspaceName $WorkspaceName -AppId $AppId -AppName $AppName -SourceUrl ([uri][string]$asset['path']).AbsoluteUri)) {
                     $queries.Add($row)
@@ -2881,8 +3062,11 @@ function Get-FabricAppDaxCapture {
         if ($failedAssets -gt 0 -or $Extract['assetLimitReached']) {
             $captureError = 'Some saved scripts could not be inspected, or the asset limit was reached. Inline scripts and base URLs need manual review.'
         }
-        elseif ($queries.Count -eq 0) {
+        elseif ($queries.Count -eq 0 -and $ConfiguredModels.Count -gt 0) {
             $captureError = 'No DAX literals were found in inspected scripts; this does not prove absence of queries.'
+        }
+        elseif ($queries.Count -eq 0) {
+            Write-Host "[INFO] Fabric App '$AppName': No DAX literals were found in inspected scripts; the app backup is retained. This does not prove absence of runtime queries."
         }
     }
     catch {
@@ -2895,6 +3079,7 @@ function Get-FabricAppDaxCapture {
         Select-Object connectionAlias, modelId, modelWorkspaceId, evidence -Unique)
     $configuredModels = @(Resolve-FabricAppModelNames -Mappings $configuredModels -Datasets $Datasets -Workspaces $Workspaces)
     $configuredAliases = @($configuredModels.connectionAlias | Select-Object -Unique)
+    $knownAliases = @($configuredAliases) + $UnmappedAliases
     $queryRows = @($queries.ToArray())
     foreach ($queryRow in $queryRows) {
         $queryAlias = [string]$queryRow.ConnectionAlias
@@ -2904,7 +3089,7 @@ function Get-FabricAppDaxCapture {
             $queryRow.ConnectionAlias = $aliasMatches[0]
         }
     }
-    if ($configuredAliases.Count -gt 0) {
+    if ($knownAliases.Count -gt 0) {
         $queryRows = @($queryRows |
             Group-Object {
                 $text = @($_.PSObject.Properties |
@@ -2918,7 +3103,7 @@ function Get-FabricAppDaxCapture {
             } |
             ForEach-Object {
                 $validRows = @($_.Group | Where-Object {
-                    $_.ConnectionAlias -and $configuredAliases -ccontains $_.ConnectionAlias
+                    $_.ConnectionAlias -and $knownAliases -contains $_.ConnectionAlias
                 })
                 if ($validRows.Count -gt 0) {
                     $validRows
@@ -2948,8 +3133,7 @@ function Get-FabricAppDaxCapture {
             }
         })
     if (-not $captureError -and $models.Count -eq 0) {
-        $captureError = 'No semantic-model targets were discovered in the saved app connector configuration; query model fields remain blank.'
-        Write-Host "[WARN] Fabric App '$AppName': $captureError" -ForegroundColor Yellow
+        Write-Host "[INFO] Fabric App '$AppName': No semantic-model connections were resolved; available queries are retained with model fields blank."
     }
     if (-not $captureError) {
         Write-Host "App query extraction completed for $WorkspaceName ~ $AppName"
@@ -3041,6 +3225,7 @@ function ConvertTo-FabricAppQueryRows {
                 ComposedRows = @($(if ($query.PSObject.Properties['composedRows']) { $query.composedRows }) | Where-Object { $_ })
                 TemplateConstants = $(if ($Catalog.PSObject.Properties['constants'] -and $Catalog.constants) { $Catalog.constants } else { @{} })
                 TemplateFieldCatalog = @($(if ($Catalog.PSObject.Properties['fieldCatalog']) { $Catalog.fieldCatalog }))
+                TemplateColumnAliases = @($(if ($Catalog.PSObject.Properties['columnAliases']) { $Catalog.columnAliases }))
             }
             $text = [string]$query.text
             $offset = 0
@@ -3130,7 +3315,7 @@ function Export-FabricAppQueryWorkbook {
                 @{
                     Name = 'QueryDependencies'
                     Rows = $Dependencies
-                    Headers = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'ConnectionAlias', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'ObjectName', 'ObjectType', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'DependencyKind', 'DependencyDepth', 'Resolution', 'ReasonCode', 'Detail', 'ExistsInOtherModels')
+                    Headers = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'ConnectionAlias', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'ObjectName', 'ObjectType', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'DependencyKind', 'DependencyDepth', 'Resolution', 'ReasonCode', 'Detail', 'ExistsInOtherModels', 'TypeBasis', 'InferenceGroupId')
                 },
                 @{
                     Name = 'QueryDependencyStatus'
@@ -3148,7 +3333,7 @@ function Export-FabricAppQueryWorkbook {
             foreach ($header in $definition.Headers) { $headers.Add($header) }
             foreach ($record in $definition.Rows) {
                 foreach ($property in $record.PSObject.Properties.Name) {
-                    if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'ComposedRows')) { continue }
+                    if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'TemplateColumnAliases', 'ComposedRows')) { continue }
                     if (-not $headers.Contains($property)) { $headers.Add($property) }
                 }
             }
@@ -3505,7 +3690,7 @@ function Get-FabricAppDaxReferences {
             $references.Add([PSCustomObject]@{
                 Kind = $(if ($token.Kind -eq 'table' -or $requiredTable) { 'Table' } else { 'PossibleTable' })
                 Table = $token.Value; Name = ''; ContextTable = ''; Alias = $false; Ordering = $ordering; GeneratedValue = $false
-                Dynamic = $TemplateExpressions.Count -gt 0 -and $token.Value.Contains($dynamicMarker)
+                Dynamic = ($TemplateExpressions.Count -gt 0 -and $token.Value.Contains($dynamicMarker)) -or $token.Value -cmatch '\{\{[^{}]+\}\}'
                 LocalPossible = $hasOpaqueFragment -and $token.Kind -eq 'word'
             })
         }
@@ -3549,7 +3734,7 @@ function Get-FabricAppDaxReferences {
         $references.Add([PSCustomObject]@{
             Kind = 'Field'; Table = $table; Name = $token.Value; ContextTable = $context
             Alias = $visibleAlias; Ordering = $ordering; GeneratedValue = $false
-            Dynamic = $TemplateExpressions.Count -gt 0 -and ($table.Contains($dynamicMarker) -or $token.Value.Contains($dynamicMarker))
+            Dynamic = ($TemplateExpressions.Count -gt 0 -and ($table.Contains($dynamicMarker) -or $token.Value.Contains($dynamicMarker))) -or $table -cmatch '\{\{[^{}]+\}\}' -or $token.Value -cmatch '\{\{[^{}]+\}\}'
             LocalPossible = $hasOpaqueFragment -and -not $table
         })
     }
@@ -3581,8 +3766,18 @@ function Get-FabricAppQueryDependencies {
 
     $ErrorActionPreference = 'Stop'
     $fragmentEvidence = @('DaxFragment', 'ConfigExpression')
+    # Whitespace runs and padding differ between a query and the saved model for the same name.
+    function Get-NormalName([string]$Name) {
+        [regex]::Replace($Name, '\s+', ' ').Trim()
+    }
     function Get-ObjectKey([string]$Type, [string]$Table, [string]$Name) {
-        ($Type + [char]0 + $Table + [char]0 + $Name).ToLowerInvariant()
+        ($Type + [char]0 + (Get-NormalName $Table) + [char]0 + (Get-NormalName $Name)).ToLowerInvariant()
+    }
+    function Get-FieldKey([string]$Table, [string]$Name) {
+        (Get-NormalName $Table) + [char]0 + (Get-NormalName $Name)
+    }
+    function Get-NameKey([string]$Type, [string]$Name) {
+        $Type + [char]0 + (Get-NormalName $Name)
     }
     function Get-ObjectType([string]$Type) {
         if ($Type -match 'Column$') { return 'Column' }
@@ -3675,8 +3870,8 @@ function Get-FabricAppQueryDependencies {
         if ($model.Objects.ContainsKey($key)) { continue }
         $object = [PSCustomObject]@{ Key = $key; Type = $type; Table = [string]$row.Table; Name = [string]$row.Name }
         $model.Objects[$key] = $object
-        if ($type -in @('Column', 'Measure')) { $model.Fields[([string]$row.Table + [char]0 + [string]$row.Name)] = $key }
-        $nameKey = $type + [char]0 + [string]$row.Name
+        if ($type -in @('Column', 'Measure')) { $model.Fields[(Get-FieldKey ([string]$row.Table) ([string]$row.Name))] = $key }
+        $nameKey = Get-NameKey $type ([string]$row.Name)
         if (-not $model.Names.ContainsKey($nameKey)) { $model.Names[$nameKey] = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
         $null = $model.Names[$nameKey].Add($key)
     }
@@ -3686,21 +3881,36 @@ function Get-FabricAppQueryDependencies {
         if ($Reference.Kind -in @('Table', 'PossibleTable')) {
             $key = Get-ObjectKey 'Table' $Reference.Table $Reference.Table
             if ($Model.Objects.ContainsKey($key)) { return $Model.Objects[$key] }
-            return
+            return Resolve-CatalogAlternative $Reference $Model
         }
         if (-not $Reference.Table -and $Reference.Alias) { return }
         if ($Reference.Table) {
-            $key = $Reference.Table + [char]0 + $Reference.Name
+            $key = Get-FieldKey $Reference.Table $Reference.Name
             if ($Model.Fields.ContainsKey($key)) { return $Model.Objects[$Model.Fields[$key]] }
-            return
+            return Resolve-CatalogAlternative $Reference $Model
         }
-        $nameKey = 'Measure' + [char]0 + $Reference.Name
+        $nameKey = Get-NameKey 'Measure' $Reference.Name
         if ($Model.Names.ContainsKey($nameKey)) { $keys += @($Model.Names[$nameKey]) }
         if ($Reference.ContextTable) {
             $columnKey = Get-ObjectKey 'Column' $Reference.ContextTable $Reference.Name
             if ($Model.Objects.ContainsKey($columnKey)) { $keys += $columnKey }
         }
         if ($keys.Count -eq 1) { return $Model.Objects[$keys[0]] }
+    }
+    # The app's own catalog pairs a legacy name with the model object that carries it. It is used only when exactly one
+    # of the pairs exists in this model, so a name the catalog maps to several tables is never guessed.
+    function Resolve-CatalogAlternative($Reference, $Model) {
+        if (-not $Reference.PSObject.Properties['Alternatives']) { return }
+        $found = @{}
+        foreach ($alternative in $Reference.Alternatives) {
+            $object = if ($Reference.Kind -in @('Table', 'PossibleTable')) { $Model.Objects[(Get-ObjectKey 'Table' $alternative.Table $alternative.Table)] }
+                else {
+                    $fieldKey = Get-FieldKey $alternative.Table $alternative.Name
+                    if ($Model.Fields.ContainsKey($fieldKey)) { $Model.Objects[$Model.Fields[$fieldKey]] }
+                }
+            if ($object) { $found[$object.Key] = $object }
+        }
+        if ($found.Count -eq 1) { @($found.Values)[0] }
     }
     function Get-ModelLabel([string]$ModelId) {
         if ($models.ContainsKey($ModelId) -and $models[$ModelId].ModelName) { return $models[$ModelId].ModelName }
@@ -3717,7 +3927,7 @@ function Get-FabricAppQueryDependencies {
             return 'TableMissing'
         }
         $candidateCount = 0
-        if ($Model.Names.ContainsKey('Measure' + [char]0 + $Reference.Name)) { $candidateCount += $Model.Names['Measure' + [char]0 + $Reference.Name].Count }
+        if ($Model.Names.ContainsKey((Get-NameKey 'Measure' $Reference.Name))) { $candidateCount += $Model.Names[(Get-NameKey 'Measure' $Reference.Name)].Count }
         if ($Reference.ContextTable -and $Model.Objects.ContainsKey((Get-ObjectKey 'Column' $Reference.ContextTable $Reference.Name))) { $candidateCount++ }
         if ($candidateCount -gt 1) { return 'AmbiguousReference' }
         # A fragment has no enclosing query, so an unqualified name may be a row-context column or a generated column.
@@ -3763,6 +3973,21 @@ function Get-FabricAppQueryDependencies {
         if ($constantSource -is [Collections.IDictionary]) { foreach ($key in $constantSource.Keys) { $constants[[string]$key] = [string]$constantSource[$key] } }
         elseif ($constantSource) { foreach ($property in $constantSource.PSObject.Properties) { $constants[$property.Name] = [string]$property.Value } }
         $list = @(Get-FabricAppDaxReferences -Text $Text -TemplateExpressions @($Query.TemplateExpressions) -IsTemplate:($Query.Evidence -eq 'DynamicTemplate') -IsFragment:($Query.Evidence -in $fragmentEvidence) -Constants $constants -FieldCatalog @($(if ($Query.PSObject.Properties['TemplateFieldCatalog']) { $Query.TemplateFieldCatalog })) -TemplateValueExpressions @($(if ($Query.PSObject.Properties['TemplateValueExpressions']) { $Query.TemplateValueExpressions })))
+        $aliasPairs = @($(if ($Query.PSObject.Properties['TemplateColumnAliases']) { $Query.TemplateColumnAliases }))
+        if ($aliasPairs.Count) {
+            $pairMap = @{}
+            foreach ($pair in $aliasPairs) {
+                foreach ($mapKey in @((Get-FieldKey $pair.fromTable $pair.fromName), (Get-FieldKey $pair.fromTable ''))) {
+                    if (-not $pairMap.ContainsKey($mapKey)) { $pairMap[$mapKey] = [Collections.Generic.List[object]]::new() }
+                    $pairMap[$mapKey].Add([PSCustomObject]@{ Table = [string]$pair.toTable; Name = [string]$pair.toName })
+                }
+            }
+            foreach ($reference in $list) {
+                if ($reference.Dynamic -or -not $reference.Table) { continue }
+                $mapKey = if ($reference.Kind -eq 'Field') { Get-FieldKey $reference.Table $reference.Name } else { Get-FieldKey $reference.Table '' }
+                if ($pairMap.ContainsKey($mapKey)) { $reference | Add-Member -NotePropertyName Alternatives -NotePropertyValue $pairMap[$mapKey].ToArray() -Force }
+            }
+        }
         $referenceCache[$cacheKey] = $list
         $list
     }
@@ -3964,7 +4189,7 @@ function Get-FabricAppQueryDependencies {
             $text = $item.Text
             $identity = @($query.WorkspaceId, $query.AppId, $query.SourceUrl, $query.QuerySymbol, $query.ConnectionAlias, $query.ModelWorkspaceId, $query.ModelId, $text) | ConvertTo-Json -Compress
             $queryId = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '').ToLowerInvariant()
-            $exportQuery = $query | Select-Object * -ExcludeProperty TemplateExpressions, TemplateValueExpressions, TemplateConstants, TemplateFieldCatalog, ComposedRows
+            $exportQuery = $query | Select-Object * -ExcludeProperty TemplateExpressions, TemplateValueExpressions, TemplateConstants, TemplateFieldCatalog, TemplateColumnAliases, ComposedRows
             $exportQuery | Add-Member -NotePropertyName QueryId -NotePropertyValue $queryId -Force
             $exportQuery | Add-Member -NotePropertyName ModelSelection -NotePropertyValue $item.ModelSelection -Force
             $exportQuery | Add-Member -NotePropertyName RejectedModels -NotePropertyValue $item.RejectedModels -Force
@@ -3972,15 +4197,23 @@ function Get-FabricAppQueryDependencies {
             $queryRows.Add($exportQuery)
             $seenEdges = @{}
             $directObjects = @{}
-            $queryState = @{ Unresolved = 0; Incomplete = 0 }
+            $queryState = @{ Unresolved = 0; Incomplete = 0; InferredGroups = @{}; Inferred = 0 }
             $model = if ($item.Configured) { $models[$item.ModelKey] }
-            function Add-QueryEdge($Parent, $Target, [string]$Kind, [int]$Depth, [string]$Detail = '', [string]$Reason = '', [string[]]$OtherModels = @()) {
+            function Add-QueryEdge($Parent, $Target, [string]$Kind, [int]$Depth, [string]$Detail = '', [string]$Reason = '', [string[]]$OtherModels = @(), [string]$Resolution = '', [string]$TypeBasis = '', [string]$InferenceGroupId = '') {
                 $targetKey = Get-ObjectKey $Target.Type $Target.Table $Target.Name
                 $edgeKey = $Parent.Key + [char]1 + $targetKey + [char]1 + $Kind
                 if ($seenEdges.ContainsKey($edgeKey)) { return }
                 $seenEdges[$edgeKey] = $true
                 $resolved = -not $Detail
-                if (-not $resolved) {
+                if ($Resolution -ceq 'Inferred') {
+                    # One unverified reference counts once, even when it is listed as both a column and a measure.
+                    if (-not $queryState.InferredGroups.ContainsKey($InferenceGroupId)) {
+                        $queryState.InferredGroups[$InferenceGroupId] = $true
+                        $queryState.Unresolved++
+                        $queryState.Inferred++
+                    }
+                }
+                elseif (-not $resolved) {
                     $queryState.Unresolved++
                     # These cannot be judged against the model: the name or its definition exists only at runtime.
                     if ($Reason -in @('RuntimeIdentifier', 'UnexpandedTemplate', 'FragmentContext', 'OtherModelBranch')) { $queryState.Incomplete++ }
@@ -3995,10 +4228,28 @@ function Get-FabricAppQueryDependencies {
                     ObjectName = $Parent.Name; ObjectType = $Parent.Type
                     DependsOn = $Target.Name; DependsOnType = $Target.Type; DependsOnTable = $Target.Table
                     DependencyKind = $Kind; DependencyDepth = $Depth
-                    Resolution = $(if ($resolved) { 'Resolved' } else { 'Unresolved' }); Detail = $Detail
+                    Resolution = $(if ($Resolution) { $Resolution } elseif ($resolved) { 'Resolved' } else { 'Unresolved' }); Detail = $Detail
                     ReasonCode = $Reason; ExistsInOtherModels = ($OtherModels -join '; ')
+                    TypeBasis = $TypeBasis; InferenceGroupId = $InferenceGroupId
                 })
                 if ($resolved -and $Kind -in @('Direct query reference', 'Composed query reference')) { $directObjects[$targetKey] = $true }
+            }
+            # With no model (or no model metadata) to check against, the object type is a guess from how the name is
+            # written. A qualified field may be a column or a measure, so both are listed and share one group ID.
+            function Add-InferredReference($Parent, $Reference, [string]$Kind, [int]$Depth, [string]$ResolutionError, [string]$ResolutionCode) {
+                $groupId = $queryId + '|' + $Reference.Kind + '|' + $Reference.Table + '|' + $Reference.Name
+                $note = ' The object was inferred from the query text only, so its type is a guess.'
+                if ($Reference.Kind -in @('Table', 'PossibleTable')) {
+                    Add-QueryEdge $Parent ([PSCustomObject]@{ Type = 'Table'; Table = $Reference.Table; Name = $Reference.Table }) $Kind $Depth ($ResolutionError + $note) $ResolutionCode @() 'Inferred' 'TableInTablePosition' $groupId
+                }
+                elseif ($Reference.Table) {
+                    foreach ($type in @('Column', 'Measure')) {
+                        Add-QueryEdge $Parent ([PSCustomObject]@{ Type = $type; Table = $Reference.Table; Name = $Reference.Name }) $Kind $Depth ($ResolutionError + $note + ' It may be a column or a measure.') $ResolutionCode @() 'Inferred' 'QualifiedColumnOrMeasure' $groupId
+                    }
+                }
+                else {
+                    Add-QueryEdge $Parent ([PSCustomObject]@{ Type = 'Measure'; Table = ''; Name = $Reference.Name }) $Kind $Depth ($ResolutionError + $note + ' An unqualified name is most likely a measure, but it may be defined inside the query.') $ResolutionCode @() 'Inferred' 'UnqualifiedName' $groupId
+                }
             }
             function Add-QueryReferences($Parent, [object[]]$References, [string]$Kind, [int]$Depth, [string]$ResolutionError = '', [string]$ResolutionCode = '') {
                 foreach ($reference in $References) {
@@ -4012,6 +4263,10 @@ function Get-FabricAppQueryDependencies {
                     }
                     elseif ($reference.Kind -eq 'Field' -and -not $reference.Table -and ($reference.Alias -or $reference.GeneratedValue)) {
                         continue
+                    }
+                    elseif ($ResolutionCode -in @('NoModelMapping', 'MissingModelMetadata') -and $reference.Kind -in @('Table', 'PossibleTable', 'Field') -and
+                        -not $reference.Dynamic -and -not $reference.LocalPossible) {
+                        Add-InferredReference $Parent $reference $Kind $Depth $ResolutionError $ResolutionCode
                     }
                     else {
                         $reason = if ($ResolutionCode) { $ResolutionCode }
@@ -4173,10 +4428,6 @@ function Export-FabricAppDaxEnvironment {
         [string]$Environment = 'Public',
         [AllowEmptyCollection()][object[]]$Datasets = @(),
         [AllowEmptyCollection()][object[]]$Workspaces = @(),
-        [Parameter(Mandatory)][string]$TabularEditorPath,
-        [Parameter(Mandatory)][string]$BlankModelPath,
-        [Parameter(Mandatory)][string]$ExtractScriptPath,
-        [ValidateRange(1, 256)][int]$MaxAssets = 64,
         [AllowEmptyCollection()][object[]]$ModelObjects = @()
     )
 
@@ -4189,65 +4440,29 @@ function Export-FabricAppDaxEnvironment {
     $appQueryRows = @()
     $appModelRows = @()
     $appQueryCaptures = @()
-    $appContexts = [Collections.Generic.List[object]]::new()
+    Write-Host "[INFO] Preparing Fabric App query results for $($appItems.Count) app(s)."
     foreach ($appItem in $appItems) {
         $backupPath = Get-FabricAppBackupPath -BaseFolderPath $BaseFolderPath -ReportDate $ReportDate -WorkspaceName $appItem.WorkspaceName -AppName $appItem.FabricItemName
         $key = "$($appItem.WorkspaceId)|$($appItem.FabricItemID)"
         $connections = $ConnectionCache[$key]
         $configuredModels = @()
+        $unmappedAliases = @()
         $mappingError = 'Model connection lookup was not completed for this app.'
         if ($connections) {
             $configuredModels = @($connections.Models)
+            $unmappedAliases = @($connections.UnmappedAliases)
             $mappingError = [string]$connections.Error
             if ($connections.BackupPath) { $backupPath = [string]$connections.BackupPath }
         }
         $backupFailed = -not ($connections -and $connections.BackupPath)
-        $frontendRoot = $null
-        if (-not $backupFailed -and (Test-Path -LiteralPath $backupPath -PathType Container)) {
-            $frontendRoot = Get-FabricAppFrontendRoot -BackupPath $backupPath
-        }
-        $appContexts.Add([PSCustomObject]@{
-            Item = $appItem; Key = $key; BackupPath = $backupPath; ConfiguredModels = $configuredModels
-            MappingError = $mappingError; BackupFailed = $backupFailed; FrontendRoot = $frontendRoot
-        })
-    }
-    # One Tabular Editor run parses every app's saved scripts.
-    $extractResults = @{}
-    $extractReady = $true
-    $requests = @($appContexts | Where-Object { $_.FrontendRoot } | ForEach-Object {
-        [PSCustomObject]@{ Key = $_.Key; FrontendRoot = $_.FrontendRoot; MaxAssets = $MaxAssets }
-    })
-    if ($requests.Count -gt 0) {
-        Write-Host "[INFO] Fabric App query extraction started for $($requests.Count) app(s)."
-        try {
-            $extractResults = Invoke-FabricAppExtract -Requests $requests -TabularEditorPath $TabularEditorPath -BlankModelPath $BlankModelPath -ScriptPath $ExtractScriptPath -WorkingDirectory $BaseFolderPath -ErrorAction Stop
-        }
-        catch {
-            $extractReady = $false
-            Write-Warning "Fabric App script parsing failed: $($_.Exception.Message)" -WarningAction Continue
-        }
-    }
-    foreach ($context in $appContexts) {
-        $appItem = $context.Item
-        if (-not $extractReady -and $context.FrontendRoot) {
-            $appQueryCaptures += [PSCustomObject]@{
-                WorkspaceId = $appItem.WorkspaceId
-                WorkspaceName = $appItem.WorkspaceName
-                AppId = $appItem.FabricItemID
-                AppName = $appItem.FabricItemName
-                CaptureStatus = 'Failed'
-                CaptureError = 'Fabric App script parsing with Tabular Editor failed. Check the console error.'
-                AssetsInspected = 0
-                SkippedAssets = 0
-            }
-            continue
-        }
         Write-Host "[INFO] Extracting Fabric app queries: $($appItem.WorkspaceName) ~ $($appItem.FabricItemName)"
-        $extract = $extractResults[$context.Key]
+        $extract = $connections.Extract
         if (-not $extract) {
-            $extract = @{ error = $(if ($context.FrontendRoot) { 'Tabular Editor returned no result for this app.' } else { "No extracted frontend exists in app backup '$($context.BackupPath)'." }) }
+            $extract = @{ error = 'Saved frontend inspection did not complete for this app.' }
         }
-        $appCapture = Get-FabricAppDaxCapture -WorkspaceId $appItem.WorkspaceId -WorkspaceName $appItem.WorkspaceName -AppId $appItem.FabricItemID -AppName $appItem.FabricItemName -BackupPath $context.BackupPath -BackupFailed:$context.BackupFailed -Extract $extract -Environment $Environment -Datasets $Datasets -Workspaces $Workspaces -ConfiguredModels $context.ConfiguredModels -ModelMappingError $context.MappingError
+        $backendExtract = if ($connections) { $connections.BackendExtract }
+        $backendAliasMap = if ($connections -and $connections.BackendAliasMap) { $connections.BackendAliasMap } else { @{} }
+        $appCapture = Get-FabricAppDaxCapture -WorkspaceId $appItem.WorkspaceId -WorkspaceName $appItem.WorkspaceName -AppId $appItem.FabricItemID -AppName $appItem.FabricItemName -BackupPath $backupPath -BackupFailed:$backupFailed -Extract $extract -BackendExtract $backendExtract -BackendAliasMap $backendAliasMap -Environment $Environment -Datasets $Datasets -Workspaces $Workspaces -ConfiguredModels $configuredModels -UnmappedAliases $unmappedAliases -ModelMappingError $mappingError
         $appQueryRows += @($appCapture.Queries)
         $appModelRows += @($appCapture.Models)
         $appQueryCaptures += $appCapture.Capture
@@ -4378,6 +4593,12 @@ $global:SelectedReportIds = @{}
 $script:SelectedFabricApps = @{}
 $script:FabricAppCaptures = @{}
 $script:FabricAppBackupDate = $date
+$appExtractOptions = @{
+    TabularEditorPath = $TabularEditor2Path
+    BlankModelPath = Join-Path $configFolder 'Blank Model.bim'
+    ExtractScriptPath = $Script5Path
+    WorkingDirectory = $baseFolderPath
+}
 $script:SelectedDataAgents = @{}
 $script:DataAgentDefinitions = @{}
 
@@ -4469,8 +4690,8 @@ if ($runMode -eq 'FabricApps') {
         }
     )
     $script:FabricAppBackupPaths = @{}
-    Export-FabricAppBackups -Items $appBackupItems -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -BackupPaths $script:FabricAppBackupPaths
-    $script:FabricAppCaptures = Get-FabricAppConnectionSnapshot -Items $appBackupItems -BackupPaths $script:FabricAppBackupPaths
+    Export-FabricAppBackups -Items $appBackupItems -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -BackupPaths $script:FabricAppBackupPaths -BeforeCollection
+    $script:FabricAppCaptures = Get-FabricAppConnectionSnapshot -Items $appBackupItems -BackupPaths $script:FabricAppBackupPaths @appExtractOptions
     foreach ($pickedApp in $pickedApps) {
         try {
             $choice = $appChoices | Where-Object { $_.DatasetId -eq $pickedApp.DatasetId } | Select-Object -First 1
@@ -4480,9 +4701,11 @@ if ($runMode -eq 'FabricApps') {
             Write-Host "Resolving cached model connections for Fabric App '$($choice.App.displayName)'"
             $capture = $script:FabricAppCaptures["$($choice.WorkspaceId)|$($choice.App.id)"]
             if (-not $capture) { throw 'Model connection lookup was not completed for this app.' }
-            if (@($capture.Models).Count -eq 0) {
-                if (-not $capture.Error) { $capture.Error = 'No semantic-model connectors were found in the saved app configuration.' }
-                throw "Cannot reliably scope connected Models for Fabric App '$($choice.App.displayName)': $($capture.Error)"
+            if ($capture.Error) {
+                Write-Host "[WARN] Fabric App '$($choice.App.displayName)' model connection discovery is incomplete: $($capture.Error) App backup and available query extraction will continue." -ForegroundColor Yellow
+            }
+            elseif (@($capture.Models).Count -eq 0) {
+                Write-Host "[INFO] Fabric App '$($choice.App.displayName)': No semantic-model connections were resolved. Keeping the app selected for backup and available query extraction."
             }
             foreach ($model in $capture.Models) {
                 if (-not $model.ModelId -or -not $model.ModelWorkspaceId) {
@@ -4502,7 +4725,12 @@ if ($runMode -eq 'FabricApps') {
     }
     $workspacesInfo = @($workspacesResponse.value | Where-Object { $neededWorkspaceIds.ContainsKey($_.id) } |
         ForEach-Object { Rename-Properties -object $_ -renameMap $workspaceRenameMap })
-    Write-Host "[INFO] Resolved $($global:SelectedDatasetIds.Count) connected model(s). Preparing model metadata and eligible XMLA downloads..." -ForegroundColor Cyan
+    if ($global:SelectedDatasetIds.Count -gt 0) {
+        Write-Host "[INFO] Resolved $($global:SelectedDatasetIds.Count) connected model(s). Preparing model metadata and eligible XMLA downloads..." -ForegroundColor Cyan
+    }
+    else {
+        Write-Host "[INFO] No connected semantic models were resolved. Continuing with selected Fabric Apps and available query extraction." -ForegroundColor Cyan
+    }
     $IncludeMyWorkspace = $false
     $selection = $null
     $global:RunMode = 'FabricApps'
@@ -5630,7 +5858,12 @@ Write-Output "Power BI Environment Detail Extract Process Completed. Excel outpu
 if ($global:RunMode -eq 'Workspaces') {
     $script:FabricAppBackupPaths = @{}
     Export-FabricAppBackups -Items @($fabricItemsInfo) -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -BackupPaths $script:FabricAppBackupPaths
-    $script:FabricAppCaptures = Get-FabricAppConnectionSnapshot -Items @($fabricItemsInfo) -BackupPaths $script:FabricAppBackupPaths
+    $script:FabricAppCaptures = Get-FabricAppConnectionSnapshot -Items @($fabricItemsInfo) -BackupPaths $script:FabricAppBackupPaths @appExtractOptions
+    $referencedModels = Get-FabricAppReferencedModelInventory -Captures $script:FabricAppCaptures -KnownDatasets @($datasetsInfo) -AccessibleWorkspaces @($workspacesResponse.value) -ApiPrefix $global:PowerBIEndpoints.ApiPrefix -DatasetRenameMap $datasetRenameMap -WorkspaceRenameMap $workspaceRenameMap
+    $datasetsInfo += @($referencedModels.Datasets)
+    foreach ($referencedWorkspace in @($referencedModels.Workspaces)) {
+        if (-not @($workspacesInfo | Where-Object { $_.WorkspaceId -eq $referencedWorkspace.WorkspaceId })) { $workspacesInfo += $referencedWorkspace }
+    }
 }
 Write-Output "Model Backup Process Started"
 
@@ -5800,7 +6033,14 @@ function Invoke-ImpactIQModelDetailExtraction {
                 continue
             }
             # The C# scripts name their CSVs from the database, not the BIM filename.
-            $databaseName = [string]((Get-Content -LiteralPath $inputPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).name)
+            $bimText = Get-Content -LiteralPath $inputPath -Raw -ErrorAction Stop
+            try { $databaseName = [string]($bimText | ConvertFrom-Json -ErrorAction Stop).name }
+            catch {
+                # Windows PowerShell rejects objects with keys that differ only by case; Tabular Editor reads them fine.
+                $nameMatch = [regex]::Match($bimText, '^\s*\{\s*"name"\s*:\s*"(?<name>(?:[^"\\]|\\.)*)"')
+                if (-not $nameMatch.Success) { throw }
+                $databaseName = [regex]::Unescape($nameMatch.Groups['name'].Value)
+            }
             if ([string]::IsNullOrWhiteSpace($databaseName)) { throw "Model backup '$inputPath' has no database name." }
             $jobs.Add([PSCustomObject]@{
                 Name = "$workspaceName ~ $datasetName"
@@ -7149,7 +7389,7 @@ $EnableFabricAppDax = $true
 if ($EnableFabricAppDax -and $global:RunMode -in @('Workspaces', 'FabricApps') -and
     @($appQueryItems | Where-Object { $_.FabricItemType -eq 'AppBackend' }).Count -gt 0) {
     try {
-        Export-FabricAppDaxEnvironment -Items @($appQueryItems) -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -ConnectionCache $script:FabricAppCaptures -Environment $EnvironmentForEndpoints -Datasets @($datasetsInfo) -Workspaces @($workspacesInfo) -TabularEditorPath $TabularEditor2Path -BlankModelPath (Join-Path $configFolder 'Blank Model.bim') -ExtractScriptPath $Script5Path -ModelObjects @($semanticModelsCsvData) -ErrorAction Stop
+        Export-FabricAppDaxEnvironment -Items @($appQueryItems) -BaseFolderPath $baseFolderPath -ReportDate $script:FabricAppBackupDate -ConnectionCache $script:FabricAppCaptures -Environment $EnvironmentForEndpoints -Datasets @($datasetsInfo) -Workspaces @($workspacesInfo) -ModelObjects @($semanticModelsCsvData) -ErrorAction Stop
     }
     catch {
         Write-Host "[ERROR] Fabric App export failed: $($_.Exception.Message)" -ForegroundColor Red

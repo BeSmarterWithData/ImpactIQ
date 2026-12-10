@@ -159,15 +159,24 @@ class FaImport
 class FaCatalog
 {
     public List<FaQuery> Queries = new List<FaQuery>();
+    public List<FaModelMapping> ModelMappings = new List<FaModelMapping>();
     public List<string> ScriptReferences = new List<string>();
     public Dictionary<string, string> Constants = new Dictionary<string, string>(StringComparer.Ordinal);
     public List<string> FieldCatalog = new List<string>();
+    public List<string[]> ColumnAliases = new List<string[]>();
     public List<FaImport> Imports = new List<FaImport>();
     public Dictionary<string, string> Exports = new Dictionary<string, string>(StringComparer.Ordinal);
     public Dictionary<string, FaBinding> Bindings = new Dictionary<string, FaBinding>(StringComparer.Ordinal);
     public List<string> ShadowedNames = new List<string>();
     public bool BindingsDeferred;
     public string DeferredSource;
+}
+
+class FaModelMapping
+{
+    public string Alias;
+    public string WorkspaceId;
+    public string ModelId;
 }
 
 class FaScopeEntry
@@ -728,7 +737,6 @@ class FaParser
     static readonly Regex DaxFunctionOrKeyword = new Regex(@"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|\b(?:EVALUATE|DEFINE|VAR)\b", RegexOptions.CultureInvariant);
     static readonly Regex OwnerPattern = new Regex(@"(?:function\s+(?<name>[\w$]+)\([^{}]*\)\s*\{\s*return\s*|(?:const|let|var)\s+(?<name>[\w$]+)\s*=\s*)$", RegexOptions.CultureInvariant);
     static readonly Regex ScriptReference = new Regex(@"^(?:\.{0,2}/|https://)[^\s]+\.m?js(?:\?[^\s]*)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    static readonly Regex GuidPattern = new Regex(@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", RegexOptions.CultureInvariant);
     static readonly Regex HexRun = new Regex(@"^[0-9a-fA-F]+$", RegexOptions.CultureInvariant);
     static readonly Regex HexBraced = new Regex(@"^[0-9a-fA-F]{1,6}$", RegexOptions.CultureInvariant);
     static readonly Regex IdentifierValue = new Regex(@"^[a-zA-Z_$][\w$]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -746,7 +754,7 @@ class FaParser
     int depth;
     int queryCount;
     int fragmentCount;
-    int mappingCount;
+    List<FaModelMapping> modelMappings = new List<FaModelMapping>();
     List<FaQuery> ordered;
     Dictionary<int, int> literalTokenByStart = new Dictionary<int, int>();
     Dictionary<int, FaQuery[]> queriesByToken = new Dictionary<int, FaQuery[]>();
@@ -994,6 +1002,62 @@ class FaParser
         finally { depth--; }
     }
 
+    // Scope-resolved declaration, or the file's only `name =` in a comma-chained declaration list (minified bundles emit `const a=1,b={...}`).
+    int FindLiteralDeclaration(string name, int position)
+    {
+        FaNameDecl declaration = ResolveName(name, position);
+        if (declaration != null) return declaration.Keyword == "function" || (declaration.Keyword != "const" && IsReassigned(name, declaration.Index)) ? -1 : declaration.Index;
+        int found = -1;
+        for (int i = 1; i < tokens.Count - 2; i++)
+        {
+            if (K(i) != "word" || V(i) != name || !Is(i + 1, "=") || !(CIs(i - 1, ",") || CIn(i - 1, "const", "let", "var"))) continue;
+            if (found >= 0) return -1;
+            found = i;
+        }
+        return found >= 0 && !IsReassigned(name, found) && !functionRanges.Any(r => r.Parameters != null && Array.IndexOf(r.Parameters, name) >= 0) ? found : -1;
+    }
+
+    // A const/never-reassigned name bound to a literal string, resolved by scope (minified bundles reuse names).
+    string ResolveConstantString(string name, int position)
+    {
+        int index = FindLiteralDeclaration(name, position);
+        if (index < 0 || !Is(index + 1, "=") || !IsStringValue(index + 2) ||
+            !(Is(index + 3, ",") || Is(index + 3, ";") || Is(index + 3, "}") || index + 3 >= tokens.Count)) return null;
+        return tokens[index + 2].Value;
+    }
+
+    // name.member where name is declared as a literal object and member holds a literal string that is never reassigned.
+    string ResolveObjectMember(string name, string member, int position)
+    {
+        int declarationIndex = FindLiteralDeclaration(name, position);
+        if (declarationIndex < 0 || !Is(declarationIndex + 1, "=") || !Is(declarationIndex + 2, "{")) return null;
+        int open = declarationIndex + 2;
+        int close;
+        if (!punctCloseByOpen.TryGetValue(open, out close)) return null;
+        string value = null;
+        for (int i = open + 1; i < close; i++)
+        {
+            if (Is(i, "{") || Is(i, "[") || Is(i, "("))
+            {
+                int inner;
+                if (!punctCloseByOpen.TryGetValue(i, out inner)) return null;
+                i = inner;
+                continue;
+            }
+            if ((K(i) == "word" || K(i) == "string") && V(i) == member && Is(i + 1, ":") && IsStringValue(i + 2) && (Is(i + 3, ",") || i + 3 == close))
+            {
+                if (value != null) return null;
+                value = tokens[i + 2].Value;
+            }
+        }
+        if (value == null) return null;
+        for (int i = 0; i < tokens.Count - 3; i++)
+        {
+            if (K(i) == "word" && V(i) == name && Is(i + 1, ".") && V(i + 2) == member && Is(i + 3, "=")) return null;
+        }
+        return value;
+    }
+
     Dictionary<string, object> ReadObject(ref int index, int objectDepth)
     {
         if (objectDepth > 8 || index >= tokens.Count || !Is(index, "{")) throw new Exception("Unsupported model configuration.");
@@ -1007,8 +1071,22 @@ class FaParser
             if (index >= tokens.Count || !Is(index, ":")) throw new Exception("Unsupported configuration property.");
             index++;
             if (index >= tokens.Count) throw new Exception("Incomplete configuration.");
-            if (tokens[index].Kind == "string") { result[key.Value] = tokens[index].Value; index++; }
+            if (IsStringValue(index)) { result[key.Value] = tokens[index].Value; index++; }
             else if (Is(index, "{")) result[key.Value] = ReadObject(ref index, objectDepth + 1);
+            else if (K(index) == "word" && Is(index + 1, ".") && K(index + 2) == "word" && (Is(index + 3, ",") || Is(index + 3, "}")))
+            {
+                string member = ResolveObjectMember(tokens[index].Value, tokens[index + 2].Value, tokens[index].Start);
+                if (member == null) throw new Exception("Nonliteral model configuration.");
+                result[key.Value] = member;
+                index += 3;
+            }
+            else if (K(index) == "word" && (Is(index + 1, ",") || Is(index + 1, "}")))
+            {
+                string constant = ResolveConstantString(tokens[index].Value, tokens[index].Start);
+                if (constant == null) throw new Exception("Nonliteral model configuration.");
+                result[key.Value] = constant;
+                index++;
+            }
             else throw new Exception("Nonliteral model configuration.");
             if (index < tokens.Count && Is(index, ",")) index++;
             else if (index >= tokens.Count || !Is(index, "}")) throw new Exception("Unsupported configuration expression.");
@@ -1018,14 +1096,15 @@ class FaParser
         return result;
     }
 
-    // Scans the whole token list for the `semanticModels` configuration. Only the number of valid mappings matters
-    // here (it disables the config-only shortcut); the app's connector file supplies the real model mappings.
+    // Older Rayfin clients can declare the model routing in a literal frontend configuration.
     void ReadMappings()
     {
-        for (int tokenIndex = 0; tokenIndex < tokens.Count - 2; tokenIndex++)
+        for (int tokenIndex = 1; tokenIndex < tokens.Count - 2; tokenIndex++)
         {
-            if (!Is(tokenIndex, "semanticModels") || !Is(tokenIndex + 1, ":")) continue;
-            if (!Is(tokenIndex + 2, "{")) continue;
+            if (K(tokenIndex - 1) != "punct" || !CIn(tokenIndex - 1, "{", ",")) continue;
+            if (!CIs(tokenIndex, "semanticModels") || (K(tokenIndex) != "word" && K(tokenIndex) != "string")) continue;
+            if (K(tokenIndex + 1) != "punct" || !CIs(tokenIndex + 1, ":")) continue;
+            if (K(tokenIndex + 2) != "punct" || !CIs(tokenIndex + 2, "{")) continue;
             int objectIndex = tokenIndex + 2;
             try
             {
@@ -1033,18 +1112,16 @@ class FaParser
                 foreach (string alias in configuration.Keys)
                 {
                     Dictionary<string, object> model = configuration[alias] as Dictionary<string, object>;
-                    if (model == null) continue;
-                    // A missing key raises in PowerShell for a generic dictionary, abandoning the rest of this object.
-                    if (!model.ContainsKey("workspaceId")) throw new KeyNotFoundException();
-                    string workspaceId = model["workspaceId"] as string;
-                    if (workspaceId == null || !GuidPattern.IsMatch(workspaceId)) continue;
-                    if (!model.ContainsKey("itemId")) throw new KeyNotFoundException();
-                    string itemId = model["itemId"] as string;
-                    if (itemId == null || !GuidPattern.IsMatch(itemId)) continue;
-                    mappingCount++;
+                    object workspaceValue, itemValue;
+                    Guid workspaceId, itemId;
+                    if (string.IsNullOrWhiteSpace(alias) || model == null ||
+                        !model.TryGetValue("workspaceId", out workspaceValue) || !model.TryGetValue("itemId", out itemValue) ||
+                        !Guid.TryParseExact(workspaceValue as string, "D", out workspaceId) || workspaceId == Guid.Empty ||
+                        !Guid.TryParseExact(itemValue as string, "D", out itemId) || itemId == Guid.Empty) continue;
+                    modelMappings.Add(new FaModelMapping { Alias = alias, WorkspaceId = workspaceId.ToString(), ModelId = itemId.ToString() });
                 }
             }
-            catch (Exception) { }
+            catch (Exception) { } // Nonliteral objects do not supply static model IDs.
         }
     }
 
@@ -1197,7 +1274,7 @@ class FaParser
     {
         for (int tokenIndex = 0; tokenIndex < tokens.Count - 2; tokenIndex++)
         {
-            if (K(tokenIndex) != "word" || !Is(tokenIndex + 1, "=") || K(tokenIndex + 2) != "string" || !IdentifierValue.IsMatch(V(tokenIndex + 2))) continue;
+            if (K(tokenIndex) != "word" || !Is(tokenIndex + 1, "=") || !IsStringValue(tokenIndex + 2) || !IdentifierValue.IsMatch(V(tokenIndex + 2))) continue;
             aliasVariables[tokens[tokenIndex].Value] = tokens[tokenIndex + 2].Value;
         }
         for (int tokenIndex = 0; tokenIndex < tokens.Count - 4; tokenIndex++)
@@ -1272,6 +1349,7 @@ class FaParser
 
     Dictionary<string, string> tableConstants = new Dictionary<string, string>(StringComparer.Ordinal);
     SortedSet<string> fieldCatalog = new SortedSet<string>(StringComparer.Ordinal);
+    List<string[]> columnAliases = new List<string[]>();
     HashSet<string> parameterNames = new HashSet<string>(StringComparer.Ordinal);
     Dictionary<string, int> inlineBindingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
     Dictionary<int, int> inlineEnclosingOpen = new Dictionary<int, int>();
@@ -1288,11 +1366,13 @@ class FaParser
     FaCatalog Run()
     {
         ReadCode(false);
-        ReadMappings();
         BuildTokenIndexes();
-        bool configOnly = !requireBindings && mappingCount == 0 && !ordered.Any(q => !string.Equals(q.Evidence, "ConfigExpression", StringComparison.Ordinal)) && !ConnectionWords.IsMatch(src);
         BuildDelimiterIndexes();
         BuildAliasVariablesAndFunctions();
+        ReadMappings();
+        ReadColumnAliases();
+        nameDeclarations = null; // rebuilt once inline declarators are known
+        bool configOnly = !requireBindings && modelMappings.Count == 0 && !ordered.Any(q => !string.Equals(q.Evidence, "ConfigExpression", StringComparison.Ordinal)) && !ConnectionWords.IsMatch(src);
         if (configOnly) return ConfigOnlyCatalog();
         if (FaOptions.Improved) BuildAliasEntries();
         BuildConstants();
@@ -1314,6 +1394,8 @@ class FaParser
         ApplyAliasHeuristics();
         FaCatalog catalog = new FaCatalog();
         catalog.Queries = ordered;
+        catalog.ModelMappings = modelMappings;
+        catalog.ColumnAliases = columnAliases;
         catalog.ScriptReferences = references;
         catalog.Constants = tableConstants;
         catalog.FieldCatalog = new List<string>(fieldCatalog);
@@ -1365,9 +1447,38 @@ class FaParser
         FaCatalog catalog = new FaCatalog();
         catalog.Queries = ordered;
         catalog.ScriptReferences = references;
+        catalog.ColumnAliases = columnAliases;
         catalog.BindingsDeferred = true;
         catalog.DeferredSource = src;
         return catalog;
+    }
+
+    static readonly Regex CatalogObject = new Regex(@"\{[^{}]{0,1200}?\}", RegexOptions.CultureInvariant);
+    static readonly Regex CatalogSource = new Regex(@"(?<![\w$])sourceColumnRef\s*:\s*(?<q>[`""'])(?<ref>(?:(?!\k<q>)[^\\$])*)\k<q>", RegexOptions.CultureInvariant);
+    static readonly Regex CatalogColumn = new Regex(@"(?<![\w$])columnRef\s*:\s*(?<q>[`""'])(?<ref>(?:(?!\k<q>)[^\\$])*)\k<q>", RegexOptions.CultureInvariant);
+    static readonly Regex ColumnReference = new Regex(@"^\s*(?:'(?<table>(?:[^']|'')+)'|(?<table>[\w .&()|,-]+?))\s*\[(?<name>(?:[^\]]|\]\])+)\]\s*$", RegexOptions.CultureInvariant);
+
+    // Report catalogs pair the table and column names a query uses (`sourceColumnRef`) with the model object that
+    // carries them (`columnRef`); the dependency stage uses a pair only when exactly one target exists in the model.
+    void ReadColumnAliases()
+    {
+        if (src.IndexOf("sourceColumnRef", StringComparison.Ordinal) < 0 || src.IndexOf("columnRef", StringComparison.Ordinal) < 0) return;
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match item in CatalogObject.Matches(src))
+        {
+            Match from = CatalogSource.Match(item.Value);
+            Match to = CatalogColumn.Match(item.Value);
+            if (!from.Success || !to.Success) continue;
+            Match fromParts = ColumnReference.Match(from.Groups["ref"].Value);
+            Match toParts = ColumnReference.Match(to.Groups["ref"].Value);
+            if (!fromParts.Success || !toParts.Success) continue;
+            string[] pair = new string[]
+            {
+                fromParts.Groups["table"].Value.Replace("''", "'"), fromParts.Groups["name"].Value.Replace("]]", "]"),
+                toParts.Groups["table"].Value.Replace("''", "'"), toParts.Groups["name"].Value.Replace("]]", "]")
+            };
+            if (seen.Add(string.Join("\0", pair))) columnAliases.Add(pair);
+        }
     }
 
     // Resolve `${name}` table interpolations only for names bound exactly once to a quoted table identifier.
@@ -1857,6 +1968,12 @@ class FaParser
     static readonly Regex DaxCompositionTokens = new Regex(@"//[^\r\n]*|--[^\r\n]*|/\*[\s\S]*?\*/|""(?:[^""]|"""")*""|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|[^\s]", RegexOptions.CultureInvariant);
     static readonly Regex TablePlaceholder = new Regex(@"\A__[A-Za-z0-9_]+__\z", RegexOptions.CultureInvariant);
     static readonly Regex LiteralTableName = new Regex(@"\A[\w .&()|,-]+\z", RegexOptions.CultureInvariant);
+
+    // A quoted string or a backtick string with no interpolation; bundlers emit either for the same constant.
+    bool IsStringValue(int index)
+    {
+        return index >= 0 && index < tokens.Count && (tokens[index].Kind == "string" || (tokens[index].Kind == "template" && !tokens[index].Value.Contains("${")));
+    }
 
     bool IsPlainJsLiteral(int index)
     {
@@ -2976,7 +3093,7 @@ class FaParser
         HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
         for (int tokenIndex = 0; tokenIndex < tokens.Count - 2; tokenIndex++)
         {
-            if (K(tokenIndex) == "word" && Is(tokenIndex + 1, "=") && K(tokenIndex + 2) == "string" && IdentifierValue.IsMatch(V(tokenIndex + 2)) &&
+            if (K(tokenIndex) == "word" && Is(tokenIndex + 1, "=") && IsStringValue(tokenIndex + 2) && IdentifierValue.IsMatch(V(tokenIndex + 2)) &&
                 (CIn(tokenIndex - 1, "const", "let", "var") || CIs(tokenIndex - 1, ","))) names.Add(tokens[tokenIndex].Value);
         }
         if (names.Count == 0) return;
@@ -2997,7 +3114,7 @@ class FaParser
             if (blocks.Count > 0 && punctCloseByOpen.TryGetValue(blocks.Peek(), out close)) { blockStart = tokens[blocks.Peek()].Start; blockEnd = tokens[close].End; }
             if (names.Contains(token.Value) && (CIn(tokenIndex - 1, "const", "let", "var", "function", "class") || (CIs(tokenIndex - 1, ",") && Is(tokenIndex + 1, "="))))
             {
-                string value = (Is(tokenIndex + 1, "=") && K(tokenIndex + 2) == "string" && IdentifierValue.IsMatch(V(tokenIndex + 2))) ? tokens[tokenIndex + 2].Value : null;
+                string value = (Is(tokenIndex + 1, "=") && IsStringValue(tokenIndex + 2) && IdentifierValue.IsMatch(V(tokenIndex + 2))) ? tokens[tokenIndex + 2].Value : null;
                 AddAliasDeclaration(token.Value, blockStart, blockEnd, tokenIndex, value);
             }
             else if (CIn(tokenIndex, "const", "let", "var") && (Is(tokenIndex + 1, "{") || Is(tokenIndex + 1, "[")))
@@ -3036,7 +3153,7 @@ class FaParser
         if (tokenIndex < 0 || tokenIndex >= tokens.Count) return null;
         FaTok token = tokens[tokenIndex];
         string alias;
-        if (token.Kind == "string" && IdentifierValue.IsMatch(token.Value)) return token.Value;
+        if (IsStringValue(tokenIndex) && IdentifierValue.IsMatch(token.Value)) return token.Value;
         if (token.Kind == "word" && FaOptions.Improved) return ResolveAliasVariable(token.Value, token.Start);
         if (token.Kind == "word" && aliasVariables.TryGetValue(token.Value, out alias)) return alias;
         return null;
@@ -3407,7 +3524,7 @@ class FaParser
             if (node.Kind == "alias")
             {
                 if (node.End != node.Start + 1) continue;
-                if (K(node.Start) == "string")
+                if (IsStringValue(node.Start))
                 {
                     if (IdentifierValue.IsMatch(tokens[node.Start].Value)) AddRouteValue(node, "alias|" + tokens[node.Start].Value);
                     continue;
@@ -3969,7 +4086,7 @@ static class FabricAppExtractor
         foreach (string file in Directory.EnumerateFiles(frontendRoot, "*", SearchOption.AllDirectories))
         {
             string extension = Path.GetExtension(file);
-            if (FaPs.In(extension, ".js", ".mjs")) files.Add(file);
+            if (FaPs.In(extension, ".js", ".mjs") && file.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0) files.Add(file);
         }
         foreach (string file in files.OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase))
         {
@@ -4084,8 +4201,17 @@ static class FabricAppExtractor
         catch (Exception ex) { warnings.Add("imported templates could not be linked across script files: " + ex.Message); }
         linkWatch.Stop();
         JArray assetJson = new JArray();
+        JArray modelJson = new JArray();
         foreach (FaAsset asset in assets)
         {
+            foreach (FaModelMapping mapping in asset.Catalog.ModelMappings)
+            {
+                JObject model = new JObject();
+                model["connectionAlias"] = mapping.Alias;
+                model["modelWorkspaceId"] = mapping.WorkspaceId;
+                model["modelId"] = mapping.ModelId;
+                modelJson.Add(model);
+            }
             JObject json = new JObject();
             json["uri"] = asset.Uri.AbsoluteUri;
             json["path"] = asset.Path;
@@ -4096,6 +4222,14 @@ static class FabricAppExtractor
             foreach (KeyValuePair<string, string> constant in asset.Catalog.Constants) constants[constant.Key] = constant.Value;
             json["constants"] = constants;
             json["fieldCatalog"] = new JArray(asset.Catalog.FieldCatalog.ToArray());
+            JArray aliasJson = new JArray();
+            foreach (string[] pair in asset.Catalog.ColumnAliases)
+            {
+                JObject alias = new JObject();
+                alias["fromTable"] = pair[0]; alias["fromName"] = pair[1]; alias["toTable"] = pair[2]; alias["toName"] = pair[3];
+                aliasJson.Add(alias);
+            }
+            json["columnAliases"] = aliasJson;
             assetJson.Add(json);
         }
         result["assetCount"] = assetCount;
@@ -4109,6 +4243,7 @@ static class FabricAppExtractor
         result["warnings"] = new JArray(warnings.ToArray());
         result["messages"] = new JArray(messages.ToArray());
         result["assets"] = assetJson;
+        result["modelMappings"] = modelJson;
     }
 }
 

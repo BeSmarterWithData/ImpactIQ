@@ -345,6 +345,7 @@ $state = @{
     SignInRaised = @{}
     Stopwatch = $null
     Stage = -1
+    AppBackupBeforeCollect = $false
     WorkspacesDone = 0
     AppsDone = 0
     AgentsDone = 0
@@ -383,6 +384,7 @@ function Get-GuiActivity {
     param([string]$Line)
     $text = $Line.Trim()
     if ($text -match '^\[STEP\] (?<step>.+)$') { return $Matches['step'] }
+    if ($text -match '^\[INFO\] (?<backup>Backing up Fabric App: .+)$') { return $Matches['backup'] }
     if ($text -match '^\[INFO\] (?<scan>Scanning .+ for (Reports|Models|Data Agents|Fabric Apps|Reports connected to selected Models)\.\.\.)$') { return $Matches['scan'] }
     if ($text -match '^\*\*Exporting (?<model>.+)\*\*$') { return "Backing up model: $($Matches['model'])" }
     if ($text -match '^Workspace \[(?<ws>.+?)\] (?<phase>.+?) extraction process started') { return "Reading $($Matches['phase']) - $($Matches['ws'])" }
@@ -394,7 +396,8 @@ function Get-GuiActivity {
         '^Measure Dependency Detail Extraction Process Started' { return 'Analyzing measure dependencies' }
         '^Dataflow Backup and Detail Extraction Process Started' { return 'Backing up dataflows' }
         '^Data Agent Detail Extraction Process Started' { return 'Reading data agents' }
-        '\[INFO\] Fabric App query extraction started' { return 'Reading Fabric apps' }
+        '\[INFO\] Inspecting saved Fabric App scripts and model connections' { return 'Reading Fabric app scripts and model connections' }
+        '\[INFO\] Preparing Fabric App query results' { return 'Preparing Fabric app query results' }
         '^Extraction processing finished' { return 'Wrapping up' }
     }
     return $null
@@ -405,9 +408,10 @@ function Get-GuiStages {
         @{ Name = 'Set up'; Pattern = '\[STEP\] (Preparing PowerShell|Checking Tabular Editor|Waiting for selection: Choose your cloud)' },
         @{ Name = 'Sign in'; Pattern = '\[STEP\] (Sign in to Microsoft|Waiting for selection: Choose your Fabric organization)' },
         @{ Name = 'Choose scope'; Pattern = '\[STEP\] (Loading your workspaces|Waiting for selection: (?!Choose your cloud|Choose your Fabric))' },
+        @{ Name = 'Back up apps'; Pattern = '\[STEP\] Backing up selected Fabric Apps'; BeforeCollect = $true },
         @{ Name = 'Collect'; Pattern = '\[STEP\] Extracting Power BI and Fabric details' },
-        @{ Name = 'Back up'; Pattern = 'Model Backup Process Started|Report Backup Process Started' },
-        @{ Name = 'Analyze'; Pattern = 'Report Detail Extraction Process Started|Model Detail Extraction Process Started|Measure Dependency Detail Extraction Process Started|Dataflow Backup and Detail Extraction Process Started|Data Agent Detail Extraction Process Started|Fabric App query extraction started|Extraction processing finished' }
+        @{ Name = 'Back up'; Pattern = '\[STEP\] Backing up Fabric Apps|Model Backup Process Started|Report Backup Process Started' },
+        @{ Name = 'Analyze'; Pattern = 'Report Detail Extraction Process Started|Model Detail Extraction Process Started|Measure Dependency Detail Extraction Process Started|Dataflow Backup and Detail Extraction Process Started|Data Agent Detail Extraction Process Started|Preparing Fabric App query results|Extraction processing finished' }
     )
 }
 
@@ -431,6 +435,7 @@ function Show-GuiStages {
     $stages = Get-GuiStages
     $controls.StageStrip.Children.Clear()
     for ($i = 0; $i -lt $stages.Count; $i++) {
+        if ($stages[$i].BeforeCollect -and -not $state.AppBackupBeforeCollect) { continue }
         $chip = New-Object Windows.Controls.Border
         $chip.CornerRadius = New-Object Windows.CornerRadius 12
         $chip.Padding = New-Object Windows.Thickness 10, 4, 10, 4
@@ -883,6 +888,7 @@ $controls.Run.Add_Click({
         $state.ErrorLogPath = Join-Path $state.Folder 'Config\Error Log.txt'
         $state.ErrorLogOffset = if (Test-Path -LiteralPath $state.ErrorLogPath -PathType Leaf) { (Get-Item -LiteralPath $state.ErrorLogPath).Length } else { 0 }
         $state.Stage = -1
+        $state.AppBackupBeforeCollect = $false
         $state.WorkspacesDone = 0
         $state.AppsDone = 0
         $state.AgentsDone = 0
@@ -939,6 +945,7 @@ $timer.Add_Tick({
                 $state.WorkspacesDone += [regex]::Matches($text, 'Report & Model metadata extraction process completed').Count
                 $state.AppsDone += [regex]::Matches($text, '\[INFO\] Fabric App backup saved:').Count
                 foreach ($agentMatch in [regex]::Matches($text, 'Data Agent extraction complete\. Agents found: (\d+)')) { $state.AgentsDone += [int]$agentMatch.Groups[1].Value }
+                if ($text -match '\[STEP\] Backing up selected Fabric Apps') { $state.AppBackupBeforeCollect = $true }
                 $newStage = Get-GuiStageIndex -Text $text -Current $state.Stage
                 if ($newStage -ne $state.Stage) { $state.Stage = $newStage; Show-GuiStages }
                 foreach ($step in [regex]::Matches($text, '\[STEP\] ([^\r\n]+)')) {
@@ -951,7 +958,14 @@ $timer.Add_Tick({
                 if ($null -eq $state.Request) {
                     $steps = [regex]::Matches($text, '\[STEP\] ([^\r\n]+)')
                     if ($steps.Count -gt 0) {
-                        $controls.Status.Text = $steps[$steps.Count - 1].Groups[1].Value
+                        $lastStep = $steps[$steps.Count - 1].Groups[1].Value
+                        $controls.Status.Text = $lastStep
+                        if ($lastStep -like 'Backing up *Fabric Apps...') {
+                            $controls.Detail.Text = 'Saving app definitions and bundled files to your backup folder.'
+                        }
+                        elseif ($state.AppBackupBeforeCollect -and $lastStep -like 'Extracting Power BI and Fabric details*') {
+                            $controls.Detail.Text = 'Collecting metadata for this run.'
+                        }
                     }
                     elseif ($text -match '\[INFO\] Fetching (reports|models) for selection') {
                         $controls.Status.Text = "Loading $($Matches[1]) for selection..."

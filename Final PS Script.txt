@@ -3298,6 +3298,83 @@ function ConvertTo-FabricAppQueryRows {
     }
 }
 
+# Render explanations only at the workbook boundary. Internal match state drives the
+# parser, color coding and counters, never a comparison against display prose.
+function Get-FabricAppDependencyText {
+    param([Parameter(Mandatory)]$Row)
+    $evidence = switch ($Row.EvidenceLevel) {
+        'Schema matched' {
+            switch ($Row.UsageEvidence) {
+                'Visual binding' { 'The visual names this model object directly.' }
+                'Visual filter' { 'A visual filter references this model object.' }
+                'Visual expression' { 'A visual calculation uses this model object.' }
+                default { 'This query directly references the model object.' }
+            }
+        }
+        'Inferred' { 'Identified from app source. Model unavailable for verification.' }
+        'Review' {
+            if ($Row.SearchTypeRole -eq 'Alternative') { 'Other possible type for the same reference. Count it once.' }
+            elseif ($Row.UsageEvidence -eq 'Candidate route') { 'Check which model the app selects for this query.' }
+            elseif ($Row.UsageEvidence -eq 'Blocked visual') { 'The visual names this object but is blocked.' }
+            elseif ($Row.UsageEvidence -eq 'Catalog candidate') { 'The app lists this field as a choice. Selection is unknown.' }
+            elseif ($Row.UsageEvidence -eq 'Fragment or configuration') { 'Found in a query fragment or setting. Actual use is uncertain.' }
+            elseif ($Row.UsageEvidence -eq 'Builder') { 'Query construction code mentions this object. Use is uncertain.' }
+            elseif ($Row.UsageEvidence -eq 'Composed expression') { 'Found in a query assembled from parts. Check the final expression.' }
+            elseif ($Row.UsageEvidence -eq 'Scoped query' -or $Row.ScopeNote -like '*define this name locally*') { 'Code added at runtime could define a temporary name here.' }
+            elseif ($Row.ScopeNote -like '*conditional field*') { 'The field may change depending on the selected option.' }
+            elseif ($Row.ModelMappingEvidence -eq 'ObjectMatch') { 'The model was inferred from matching names. Check the connection.' }
+            else { 'Possible app reference. Check the query and its context.' }
+        }
+        'Unresolved' { 'Could not identify a specific model object.' }
+        default { [string]$Row.EvidenceLevel }
+    }
+    $resolution = if ($Row.Resolution -eq 'Resolved') {
+        if ($Row.TypeBasis -eq 'Model metadata via app mapping') { 'Matched in the model through the app name mapping.' }
+        elseif ($Row.TypeBasis -eq 'Model metadata after spacing cleanup') { 'Matched in the model after normalizing spaces in the name.' }
+        else { 'Exact match found in the model.' }
+    }
+    elseif ($Row.Resolution -eq 'Inferred') {
+        $tableFrom = if ($Row.OwnerQueryId) { $Row.OwnerEvidence } else { 'this query' }
+        $typeFrom = if ($Row.TypeQueryId) { $Row.TypeSource } else { 'this query' }
+        if ($Row.DependsOnType -eq 'Table') { 'This query references the table directly.' }
+        elseif (-not $Row.DependsOnTable) {
+            if ($Row.OwnerEvidence -like 'Conflicting*') { 'Other queries disagree. No table assigned.' }
+            elseif ($Row.DependsOnType -eq 'Unknown') { 'The query names the field but neither the table nor the type is known.' }
+            elseif ($Row.PossibleTypes -eq 'Column | Measure') {
+                'This query suggests a ' + $Row.DependsOnType.ToLowerInvariant() + '. No supporting table reference found.'
+            }
+            else { 'Type determined from this query. No supporting table reference found.' }
+        }
+        elseif ($Row.SearchTypeRole -eq 'Alternative') {
+            "Table from $tableFrom. Type uncertain. This is the other possible type."
+        }
+        elseif ($Row.SearchTypeRole -eq 'Preferred') {
+            "Table from $tableFrom. Type uncertain. Both Column and Measure are listed."
+        }
+        elseif ($Row.PossibleTypes -eq 'Column | Measure') { "Table from $tableFrom. Could be a column or measure." }
+        elseif ($tableFrom -eq $typeFrom) { "Table and type determined from $tableFrom." }
+        else { "Table from $tableFrom. Type determined from $typeFrom." }
+    }
+    else {
+        switch ($Row.ReasonCode) {
+            'TableMissing' { 'Table name not found in the selected model.' }
+            'FieldMissing' { 'The table exists, but the field was not found in it.' }
+            'UnqualifiedNotFound' { 'No matching model object found. The name may be local to the query.' }
+            'RuntimeIdentifier' { 'The app chooses the table or field name at runtime.' }
+            'UnexpandedTemplate' { 'Part of the query is built at runtime. The name could be temporary.' }
+            'AmbiguousReference' { 'More than one model object matches this name.' }
+            'FragmentContext' { 'The surrounding query is missing. The name could be temporary.' }
+            'NoModelMapping' { 'The query could not be linked to a model.' }
+            'ModelNotConfigured' { 'The model was not found among the app connections.' }
+            'MissingModelMetadata' { 'The model is unavailable and the query alone is insufficient.' }
+            'ParseError' { 'The saved query could not be read completely.' }
+            'OtherModelBranch' { 'The reference may belong to another model selected at runtime.' }
+            default { 'No reliable match. See Detail and the original query.' }
+        }
+    }
+    [pscustomobject]@{ EvidenceLevel = $evidence; Resolution = $resolution }
+}
+
 function Export-FabricAppQueryWorkbook {
     [CmdletBinding()]
     param(
@@ -3359,13 +3436,13 @@ function Export-FabricAppQueryWorkbook {
                 @{
                     Name = 'FabricAppQueries'
                     Rows = $Queries
-                    Headers = @('WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'Evidence', 'QueryText', 'SourceUrl', 'ConnectionAlias', 'ModelId', 'ModelName', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelMappingEvidence', 'ModelSelection', 'RejectedModels', 'FittingModels', 'UnexpandedSource', 'QueryId', 'SourceSide', 'SourceLine', 'SourceColumn', 'SourceOffset', 'BindingReport', 'BindingPage', 'BindingPageId', 'BindingVisualId', 'BindingVisualType', 'BindingRole', 'BindingLabel', 'BindingKind', 'BindingHidden', 'BindingBlocked', 'Construction', 'RouteCondition')
+                    Headers = @('WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'Evidence', 'QueryText', 'QueryOnlyNames', 'SourceUrl', 'ConnectionAlias', 'ModelId', 'ModelName', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelMappingEvidence', 'ModelSelection', 'RejectedModels', 'FittingModels', 'UnexpandedSource', 'QueryId', 'SourceSide', 'SourceLine', 'SourceColumn', 'SourceOffset', 'BindingReport', 'BindingPage', 'BindingPageId', 'BindingVisualId', 'BindingVisualType', 'BindingRole', 'BindingLabel', 'BindingKind', 'BindingHidden', 'BindingBlocked', 'Construction', 'RouteCondition')
                 }
             ) + $definitions + @(
                 @{
                     Name = 'QueryDependencies'
                     Rows = $Dependencies
-                    Headers = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'ConnectionAlias', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'ObjectName', 'ObjectType', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'DependencyKind', 'DependencyDepth', 'EvidenceLevel', 'Resolution', 'PossibleTypes', 'UsageEvidence', 'ScopeNote', 'ReasonCode', 'Detail', 'ExistsInOtherModels', 'TypeBasis', 'InferenceGroupId', 'ReferenceId', 'SourceEvidence', 'UsageRole', 'ResultLabels', 'RowContextTable', 'ModelMappingEvidence', 'CandidateModelCount', 'SourceOffset', 'BindingLabel', 'TableRole', 'RouteCondition', 'DisplayLabels', 'SyntaxBasis', 'BindingReport', 'BindingPage', 'BindingVisualId', 'BindingRole')
+                    Headers = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'ConnectionAlias', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'ObjectName', 'ObjectType', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'DependencyKind', 'DependencyDepth', 'EvidenceLevel', 'Resolution', 'PossibleTypes', 'UsageEvidence', 'ScopeNote', 'ReasonCode', 'Detail', 'ExistsInOtherModels', 'TypeBasis', 'InferenceGroupId', 'ReferenceId', 'SourceEvidence', 'UsageRole', 'ResultLabels', 'ResultLabelMeaning', 'RowContextTable', 'ModelMappingEvidence', 'CandidateModelCount', 'SourceOffset', 'BindingLabel', 'TableRole', 'OwnerEvidence', 'OwnerQueryId', 'OwnerAppName', 'TypeSource', 'TypeQueryId', 'TypeAppName', 'SearchTypeRole', 'RouteCondition', 'DisplayLabels', 'SyntaxBasis', 'BindingReport', 'BindingPage', 'BindingVisualId', 'BindingRole')
                 },
                 @{
                     Name = 'QueryDependencyStatus'
@@ -3381,23 +3458,33 @@ function Export-FabricAppQueryWorkbook {
             $sheet = $package.Workbook.Worksheets.Add($definition.Name)
             $headers = [System.Collections.Generic.List[string]]::new()
             foreach ($header in $definition.Headers) { $headers.Add($header) }
+            # PowerShell property names are case-insensitive, as are Excel imports.
+            $knownHeaders = [Collections.Generic.HashSet[string]]::new($headers, [StringComparer]::OrdinalIgnoreCase)
             foreach ($record in $definition.Rows) {
                 foreach ($property in $record.PSObject.Properties.Name) {
                     if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'TemplateColumnAliases', 'TemplateResultLabels', 'ComposedRows')) { continue }
-                    if (-not $headers.Contains($property)) { $headers.Add($property) }
+                    if ($knownHeaders.Add($property)) { $headers.Add($property) }
                 }
             }
             if ($headers.Count -gt 16384) { throw 'App query export exceeds the Excel column limit.' }
             for ($column = 0; $column -lt $headers.Count; $column++) {
                 $sheet.Cells[1, ($column + 1)].Value = $headers[$column]
-                $sheet.Column($column + 1).Width = if ($headers[$column] -like 'QueryText*') { 85 } elseif ($headers[$column] -in @('ScopeNote','Detail','Coverage','DisplayLabels')) { 48 } else { 25 }
+                $sheet.Column($column + 1).Width = if ($headers[$column] -like 'QueryText*') { 85 } elseif ($headers[$column] -in @('Resolution','QueryOnlyNames')) { 60 } elseif ($headers[$column] -in @('EvidenceLevel','ScopeNote','Detail','Coverage','DisplayLabels','OwnerEvidence','TypeSource','ResultLabelMeaning')) { 46 } else { 25 }
             }
             $evidenceColumn = $headers.IndexOf('EvidenceLevel') + 1
+            $resolutionColumn = $headers.IndexOf('Resolution') + 1
+            $resultMeaningColumn = $headers.IndexOf('ResultLabelMeaning') + 1
             $evidenceColors = @{ 'Schema matched' = 'D9F0E6'; 'Inferred' = 'DAEBFF'; 'Review' = 'FFF1C2'; 'Unresolved' = 'FCE0DC' }
             $rowNumber = 2
             foreach ($record in $definition.Rows) {
+                if ($evidenceColumn -gt 0) { $explanation = Get-FabricAppDependencyText $record }
                 for ($column = 0; $column -lt $headers.Count; $column++) {
                     $value = $record.($headers[$column])
+                    if ($column + 1 -eq $evidenceColumn) { $value = $explanation.EvidenceLevel }
+                    elseif ($column + 1 -eq $resolutionColumn) { $value = $explanation.Resolution }
+                    elseif ($column + 1 -eq $resultMeaningColumn -and $record.ResultLabels) {
+                        $value = 'Temporary output names for this query. These labels do not identify additional model objects.'
+                    }
                     if ($value -is [string] -and $value.Length -gt 32767) {
                         throw "Value in $($headers[$column]) exceeds Excel's cell limit."
                     }
@@ -3440,7 +3527,8 @@ function Get-FabricAppDaxReferences {
         [switch]$IsFragment,
         [Collections.IDictionary]$Constants = @{},
         [string[]]$FieldCatalog = @(),
-        [string[]]$TemplateValueExpressions = @()
+        [string[]]$TemplateValueExpressions = @(),
+        [Collections.IDictionary]$QueryNames
     )
 
     $TemplateExpressions = @($TemplateExpressions | Where-Object { -not [string]::IsNullOrEmpty($_) })
@@ -3651,6 +3739,35 @@ function Get-FabricAppDaxReferences {
         }
         $ranges.ToArray()
     }
+    # A FILTER or CALCULATETABLE over one identifiable base table preserves its row context.
+    # Stop at projections, joins, composite inputs, shadowed variables and runtime expressions.
+    $variableOwners = @{}
+    foreach ($v in $variableRanges.Keys) {
+        if ($variableRanges[$v].Count -ne 1) { continue }
+        $seenVariables = @{}
+        $pos = $variableRanges[$v][0].Start
+        while ($pos -lt $tokens.Count) {
+            $part = $tokens[$pos]
+            if ($part.Kind -notin @('table','word') -or $part.Value.Contains($dynamicMarker)) { break }
+            if ($part.Kind -eq 'word' -and $pos+1 -lt $tokens.Count -and $tokens[$pos+1].Value -eq '(') {
+                if ($part.Value -notin @('FILTER','CALCULATETABLE')) { break }
+                $pos += 2
+                continue
+            }
+            if ($pos+1 -lt $tokens.Count -and $tokens[$pos+1].Kind -eq 'field') { break }
+            if ($part.Kind -eq 'word' -and $variables.ContainsKey($part.Value)) {
+                if ($seenVariables.ContainsKey($part.Value) -or $variableRanges[$part.Value].Count -ne 1) { break }
+                $seenVariables[$part.Value] = $true
+                $pos = $variableRanges[$part.Value][0].Start
+                continue
+            }
+            if ($part.Kind -eq 'table' -or ($part.Kind -eq 'word' -and $pos -gt 0 -and $tokens[$pos-1].Value -eq '(' -and
+                $pos+1 -lt $tokens.Count -and $tokens[$pos+1].Value -in @(',',')') -and $part.Value -notmatch '^__')) {
+                $variableOwners[$v] = $part.Value
+            }
+            break
+        }
+    }
     $aliases = @{}
     $aliasRangeCache = @{}
     $outputRanges = @()
@@ -3736,13 +3853,19 @@ function Get-FabricAppDaxReferences {
         }
         if ($frame -and $frame.Argument -eq 0 -and $previous.Value -eq '(' -and
             $token.Kind -in @('table', 'word') -and $next.Value -ne '(') {
-            if ($variables.ContainsKey($token.Value)) { $frame.InputVariable = $token.Value }
+            if ($variables.ContainsKey($token.Value)) {
+                $frame.InputVariable = $token.Value
+                if ($variableOwners.ContainsKey($token.Value)) { $frame.Table = $variableOwners[$token.Value] }
+            }
             else { $frame.Table = $token.Value }
         }
-        # A variable anywhere in a call's first argument (for example CROSSJOIN(Var, ...)) supplies that call's columns.
+        # TOPN receives its input table in argument two. Its sort keys can reference local output names.
         if ($token.Kind -eq 'word' -and $variables.ContainsKey($token.Value) -and $next.Value -ne '(' -and $previous.Value -ne 'VAR') {
             foreach ($inputFrame in $frames) {
-                if ($inputFrame.Argument -eq 0 -and -not $inputFrame.InputVariables.Contains($token.Value)) { $inputFrame.InputVariables.Add($token.Value) }
+                $tableArgument = if ($inputFrame.Function -eq 'TOPN') { 1 } else { 0 }
+                if ($inputFrame.Argument -eq $tableArgument -and -not $inputFrame.InputVariables.Contains($token.Value)) {
+                    $inputFrame.InputVariables.Add($token.Value)
+                }
             }
         }
         if ($frame -and $token.Kind -eq 'string' -and $frame.Braces -eq 0 -and $previous.Value -in @('(', ',')) {
@@ -3895,6 +4018,22 @@ function Get-FabricAppDaxReferences {
             }
         }
     }
+    # List names declared by the query separately. Never add a dependency for a declaration.
+    if ($null -ne $QueryNames) {
+        $parts = [Collections.Generic.List[string]]::new()
+        if ($variables.Count) { $parts.Add('Variables: ' + ($variables.Keys -join ', ')) }
+        if ($localMeasures.Count) {
+            $localNames = @($localMeasures.Keys | Where-Object { $_.IndexOf([char]0) -lt 0 })
+            if ($localNames.Count) { $parts.Add('Local measures: ' + ($localNames -join ', ')) }
+        }
+        if ($aliases.Count) { $parts.Add('Result names: ' + ($aliases.Keys -join ', ')) }
+        if ($parts.Count) {
+            $summary = 'Temporary names defined for this query only. These definitions are not model objects.' + [Environment]::NewLine +
+                ($parts -join [Environment]::NewLine).Replace($dynamicMarker,'{runtime}')
+            if ($summary.Length -gt 32000) { $summary = $summary.Substring(0,31960) + '... See full query.' }
+            $QueryNames.Summary = $summary
+        }
+    }
     $references.ToArray()
 }
 
@@ -3904,7 +4043,8 @@ function Get-FabricAppQueryDependencies {
         [AllowEmptyCollection()][object[]]$Queries = @(),
         [AllowEmptyCollection()][object[]]$ModelObjects = @(),
         [AllowEmptyCollection()][object[]]$AppModels = @(),
-        [AllowEmptyCollection()][object[]]$Datasets = @()
+        [AllowEmptyCollection()][object[]]$Datasets = @(),
+        [switch]$ExpandSearchTypes
     )
 
     $ErrorActionPreference = 'Stop'
@@ -4108,6 +4248,7 @@ function Get-FabricAppQueryDependencies {
     $queryRows = [Collections.Generic.List[object]]::new()
     $sha = [Security.Cryptography.SHA256]::Create()
     $referenceCache = @{}
+    $queryNameCache = @{}
     # Accumulate by spelling within one source site. The same field may filter several
     # outputs and also be grouped. Keep all of its roles and the strongest type evidence.
     function Set-ReferenceEvidence($List, $Query) {
@@ -4160,15 +4301,19 @@ function Get-FabricAppQueryDependencies {
             }
         }
     }
-    function Get-QueryReferenceList($Query, [string]$Text) {
+    function Get-QueryReferenceList($Query, [string]$Text, $ExportRow = $null) {
         $cacheKey = (@([string]$Query.WorkspaceId, [string]$Query.AppId, [string]$Query.SourceUrl, [string]$Query.Evidence, [string]$Query.BindingKind, [string]$Query.BindingRole, $Text) + @($Query.TemplateExpressions | ForEach-Object { [string]$_ }) + '|value|' + @($(if ($Query.PSObject.Properties['TemplateValueExpressions']) { $Query.TemplateValueExpressions }) | ForEach-Object { [string]$_ })) -join [string][char]0
-        if ($referenceCache.ContainsKey($cacheKey)) { return $referenceCache[$cacheKey] }
+        if ($referenceCache.ContainsKey($cacheKey)) {
+            if ($ExportRow) { $ExportRow.QueryOnlyNames = $queryNameCache[$cacheKey] }
+            return $referenceCache[$cacheKey]
+        }
+        $queryNames = @{ Summary = '' }
         $constants = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         $constantSource = if ($Query.PSObject.Properties['TemplateConstants']) { $Query.TemplateConstants }
         if ($constantSource -is [Collections.IDictionary]) { foreach ($key in $constantSource.Keys) { $constants[[string]$key] = [string]$constantSource[$key] } }
         elseif ($constantSource) { foreach ($property in $constantSource.PSObject.Properties) { $constants[$property.Name] = [string]$property.Value } }
         $parseText = if ($Query.Evidence -eq 'ScopedTemplate') { $Text -creplace '^\s*__[A-Z][A-Z0-9_]*__\s+(?=EVALUATE\b)','' } else { $Text }
-        $list = @(Get-FabricAppDaxReferences -Text $parseText -TemplateExpressions @($Query.TemplateExpressions) -IsTemplate:($Query.Evidence -eq 'DynamicTemplate') -IsFragment:($Query.Evidence -in $fragmentEvidence) -Constants $constants -FieldCatalog @($(if ($Query.PSObject.Properties['TemplateFieldCatalog']) { $Query.TemplateFieldCatalog })) -TemplateValueExpressions @($(if ($Query.PSObject.Properties['TemplateValueExpressions']) { $Query.TemplateValueExpressions })))
+        $list = @(Get-FabricAppDaxReferences -Text $parseText -QueryNames $queryNames -TemplateExpressions @($Query.TemplateExpressions) -IsTemplate:($Query.Evidence -eq 'DynamicTemplate') -IsFragment:($Query.Evidence -in $fragmentEvidence) -Constants $constants -FieldCatalog @($(if ($Query.PSObject.Properties['TemplateFieldCatalog']) { $Query.TemplateFieldCatalog })) -TemplateValueExpressions @($(if ($Query.PSObject.Properties['TemplateValueExpressions']) { $Query.TemplateValueExpressions })))
         $aliasPairs = @($(if ($Query.PSObject.Properties['TemplateColumnAliases']) { $Query.TemplateColumnAliases }))
         if ($aliasPairs.Count) {
             $pairMap = @{}
@@ -4185,6 +4330,8 @@ function Get-FabricAppQueryDependencies {
             }
         }
         Set-ReferenceEvidence $list $Query
+        $queryNameCache[$cacheKey] = $queryNames.Summary
+        if ($ExportRow) { $ExportRow.QueryOnlyNames = $queryNames.Summary }
         $referenceCache[$cacheKey] = $list
         $list
     }
@@ -4400,6 +4547,7 @@ function Get-FabricAppQueryDependencies {
             $exportQuery | Add-Member -NotePropertyName ModelSelection -NotePropertyValue $item.ModelSelection -Force
             $exportQuery | Add-Member -NotePropertyName RejectedModels -NotePropertyValue $item.RejectedModels -Force
             $exportQuery | Add-Member -NotePropertyName FittingModels -NotePropertyValue $item.FittingModels -Force
+            $exportQuery | Add-Member -NotePropertyName QueryOnlyNames -NotePropertyValue '' -Force
             $queryRows.Add($exportQuery)
             $seenEdges = @{}
             $directObjects = @{}
@@ -4520,7 +4668,13 @@ function Get-FabricAppQueryDependencies {
                     DependencyKind = $Kind; DependencyDepth = $Depth
                     Resolution = $(if ($Resolution) { $Resolution } elseif ($resolved) { 'Resolved' } else { 'Unresolved' }); Detail = $Detail
                     ReasonCode = $Reason; ExistsInOtherModels = ($OtherModels -join '; ')
-                    TypeBasis = $(if ($resolved) { 'Model metadata' } elseif ($TypeBasis) { $TypeBasis } else { $RefInfo.TypeBasis })
+                    TypeBasis = $(if ($resolved -and $RefInfo -and
+                        (($RefInfo.Table -and $RefInfo.Table -ne $Target.Table) -or ($RefInfo.Name -and $RefInfo.Name -ne $Target.Name))) {
+                        if (($RefInfo.Table -and (Get-NormalName $RefInfo.Table) -ne (Get-NormalName $Target.Table)) -or
+                            ($RefInfo.Name -and (Get-NormalName $RefInfo.Name) -ne (Get-NormalName $Target.Name))) {
+                            'Model metadata via app mapping'
+                        } else { 'Model metadata after spacing cleanup' }
+                    } elseif ($resolved) { 'Model metadata' } elseif ($TypeBasis) { $TypeBasis } else { $RefInfo.TypeBasis })
                     InferenceGroupId = $InferenceGroupId; ReferenceId = $referenceId
                     PossibleTypes = $possible; UsageEvidence = $usage; SourceEvidence = $query.Evidence
                     UsageRole = $(if ($RefInfo.UsageRole) { $RefInfo.UsageRole } elseif ($Target.Type -eq 'Table') { 'Table expression' })
@@ -4530,6 +4684,8 @@ function Get-FabricAppQueryDependencies {
                     SourceOffset = $query.SourceOffset; BindingLabel = $query.BindingLabel
                     EvidenceLevel = $level; ScopeNote = $scopeNote; RouteCondition = $query.RouteCondition
                     SyntaxBasis = $RefInfo.TypeBasis; DisplayLabels = $display
+                    OwnerEvidence = ''; OwnerQueryId = ''; OwnerAppName = ''
+                    TypeSource = ''; TypeQueryId = ''; TypeAppName = ''; SearchTypeRole = ''
                     TableRole = $(if (-not $Target.Table -or $Target.Type -eq 'Unknown') { 'Unknown' } elseif ($Target.Type -eq 'Table') { 'Explicit table' } elseif ($resolved) { 'Owning table' } else { 'Source qualifier' })
                     BindingReport = $query.BindingReport; BindingPage = $query.BindingPage
                     BindingVisualId = $query.BindingVisualId; BindingRole = $query.BindingRole
@@ -4635,7 +4791,7 @@ function Get-FabricAppQueryDependencies {
             # Retain pure metadata requests in the query inventory without a phantom dependency.
             if ($text -match '\bINFO\.VIEW\.(COLUMNS|TABLES|MEASURES|RELATIONSHIPS)\s*\(') {
                 try {
-                    $metadataRefs = @(Get-QueryReferenceList $query $text | Where-Object { -not $_.Alias -and -not $_.GeneratedValue })
+                    $metadataRefs = @(Get-QueryReferenceList $query $text $exportQuery | Where-Object { -not $_.Alias -and -not $_.GeneratedValue })
                     if (-not $metadataRefs.Count) {
                         $statuses.Add([PSCustomObject][ordered]@{
                             QueryId = $queryId; AppId = $query.AppId; AppName = $query.AppName; QuerySymbol = $query.QuerySymbol; ModelId = $query.ModelId
@@ -4650,7 +4806,7 @@ function Get-FabricAppQueryDependencies {
             if ($resolutionError) {
                 $references = @()
                 try {
-                    $references = @(Get-QueryReferenceList $query $text)
+                    $references = @(Get-QueryReferenceList $query $text $exportQuery)
                     Add-QueryReferences $root $references 'Direct query reference' 1 $resolutionError $resolutionCode
                 }
                 catch [FormatException] {
@@ -4684,7 +4840,7 @@ function Get-FabricAppQueryDependencies {
             }
             else {
                 try {
-                    $references = @(Get-QueryReferenceList $query $text)
+                    $references = @(Get-QueryReferenceList $query $text $exportQuery)
                     Add-QueryReferences $root $references 'Direct query reference' 1
                 }
                 catch [FormatException] {
@@ -4751,27 +4907,137 @@ function Get-FabricAppQueryDependencies {
         }
     }
     finally { $sha.Dispose() }
-    # Strengthen ambiguous spellings only within the exact target pair and qualified field.
-    # A label, bare name, fragment, blocked placement or ambiguous route cannot supply evidence.
-    $typedFields = @{}
-    $pendingFields = [Collections.Generic.List[object]]::new()
-    foreach ($edge in $edges) {
-        if ($edge.EvidenceLevel -ne 'Inferred' -or $edge.Resolution -ne 'Inferred' -or -not $edge.DependsOnTable -or -not $edge.ModelId -or
-            -not $edge.ModelWorkspaceId -or $edge.CandidateModelCount -ne 1 -or
-            $edge.UsageEvidence -notin @('DAX reference','Visual binding','Visual filter')) { continue }
-        if ($edge.PossibleTypes -eq 'Column | Measure') { $pendingFields.Add($edge); continue }
-        if ($edge.PossibleTypes -notin @('Column','Measure')) { continue }
-        $key = (Get-ModelKey $edge.ModelWorkspaceId $edge.ModelId) + [char]0 + (Get-FieldKey $edge.DependsOnTable $edge.DependsOn)
-        if ($typedFields.ContainsKey($key) -and $typedFields[$key] -ne $edge.PossibleTypes) { $typedFields[$key] = 'Conflict' }
-        else { $typedFields[$key] = $edge.PossibleTypes }
+    # Infer from the complete extraction, independent of query order. Only original, qualified
+    # uses can supply evidence. Keep each workspace/model pair isolated, even across apps.
+    $measureOwners = @{}
+    $columnOwners = @{}
+    $fieldTypes = @{}
+    $pending = [Collections.Generic.List[object]]::new()
+    function Get-OwnerKey($Edge) {
+        (Get-ModelKey $Edge.ModelWorkspaceId $Edge.ModelId) + [char]0 + ([string]$Edge.DependsOn).Trim()
     }
-    foreach ($edge in $pendingFields) {
-        $key = (Get-ModelKey $edge.ModelWorkspaceId $edge.ModelId) + [char]0 + (Get-FieldKey $edge.DependsOnTable $edge.DependsOn)
-        if ($typedFields[$key] -notin @('Column','Measure')) { continue }
-        $edge.DependsOnType = $typedFields[$key]
-        $edge.PossibleTypes = $typedFields[$key]
+    function Add-FieldEvidence($Index, $Key, $Source) {
+        if (-not $Index.ContainsKey($Key)) {
+            $Index[$Key] = @{ First = $Source; PerApp = @{}; PerQuery = @{}; Conflict = $false }
+        }
+        $entry = $Index[$Key]
+        if ($entry.First.DependsOnTable.Trim() -ne $Source.DependsOnTable.Trim() -or
+            $entry.First.DependsOnType -ne $Source.DependsOnType) {
+            $entry.Conflict = $true
+        }
+        $appKey = Get-AppKey $Source.WorkspaceId $Source.AppId
+        if (-not $entry.PerApp.ContainsKey($appKey)) { $entry.PerApp[$appKey] = $Source }
+        $entry.PerQuery[$Source.QueryId] = $Source
+    }
+    function Get-FieldProof($Entry, $Target) {
+        if (-not $Entry -or $Entry.Conflict) { return }
+        # A distinct qualified occurrence in this query outranks other occurrences.
+        $same = $Entry.PerQuery[$Target.QueryId]
+        if ($same -and $same.ReferenceId -ne $Target.ReferenceId) { return $same }
+        $appKey = Get-AppKey $Target.WorkspaceId $Target.AppId
+        $local = $Entry.PerApp[$appKey]
+        if ($local -and $local.QueryId -ne $Target.QueryId) { return $local }
+        if ($same) {
+            foreach ($candidate in $Entry.PerQuery.Values) {
+                if ($candidate.QueryId -ne $Target.QueryId -and $candidate.AppId -eq $Target.AppId -and
+                    $candidate.WorkspaceId -eq $Target.WorkspaceId) { return $candidate }
+            }
+        }
+        if ($Entry.First.QueryId -ne $Target.QueryId) { return $Entry.First }
+        foreach ($candidate in $Entry.PerQuery.Values) {
+            if ($candidate.QueryId -ne $Target.QueryId) { return $candidate }
+        }
+    }
+    function Get-ProofLocation($Source, $Target) {
+        if ($Source.QueryId -eq $Target.QueryId) { return 'this query' }
+        if ($Source.AppId -eq $Target.AppId -and $Source.WorkspaceId -eq $Target.WorkspaceId) { return 'another query in this app' }
+        'a query in another app using the same model'
+    }
+    foreach ($edge in $edges) {
+        if ($edge.Resolution -ne 'Inferred' -or $edge.ReasonCode -ne 'MissingModelMetadata' -or
+            -not $edge.ModelWorkspaceId -or -not $edge.ModelId -or -not $edge.QueryId -or
+            [string]::IsNullOrWhiteSpace($edge.DependsOn) -or $edge.DependsOnType -eq 'Table') { continue }
+        if (-not $edge.DependsOnTable -or $edge.PossibleTypes -eq 'Column | Measure') { $pending.Add($edge) }
+        if ($edge.EvidenceLevel -ne 'Inferred' -or $edge.CandidateModelCount -ne 1 -or
+            $edge.UsageEvidence -notin @('DAX reference','Visual binding','Visual filter','Visual expression') -or
+            $edge.TableRole -ne 'Source qualifier' -or [string]::IsNullOrWhiteSpace($edge.DependsOnTable) -or
+            $edge.DependsOnTable -match '\{runtime\}|\$\{|^__.*__$') { continue }
+        $nameKey = Get-OwnerKey $edge
+        $fieldKey = $nameKey + [char]0 + $edge.DependsOnTable.Trim()
+        if ($edge.PossibleTypes -eq 'Column') {
+            Add-FieldEvidence $columnOwners $nameKey $edge
+            Add-FieldEvidence $fieldTypes $fieldKey $edge
+        }
+        elseif ($edge.DependsOnType -eq 'Measure' -and -not $edge.RowContextTable -and
+            $edge.SyntaxBasis -in @('Declared measure','Scalar value position','Nested scalar expression')) {
+            Add-FieldEvidence $measureOwners $nameKey $edge
+            Add-FieldEvidence $fieldTypes $fieldKey $edge
+        }
+    }
+    foreach ($edge in $pending) {
+        $nameKey = Get-OwnerKey $edge
+        if (-not $edge.DependsOnTable) {
+            if ($edge.CandidateModelCount -ne 1 -or $edge.UsageEvidence -notin
+                @('DAX reference','Visual expression','Visual filter','Scoped query','Composed expression')) { continue }
+            $entry = $null
+            if ($edge.DependsOnType -eq 'Measure' -and -not $edge.RowContextTable) {
+                $entry = $measureOwners[$nameKey]
+            }
+            elseif ($edge.DependsOnType -in @('Unknown','Column') -and $edge.RowContextTable -and
+                -not $measureOwners.ContainsKey($nameKey)) {
+                $entry = $fieldTypes[$nameKey + [char]0 + $edge.RowContextTable.Trim()]
+                if ($entry -and $entry.First.DependsOnType -ne 'Column') { continue }
+            }
+            elseif ($edge.PossibleTypes -eq 'Column') {
+                $entry = $columnOwners[$nameKey]
+            }
+            if ($entry -and $entry.Conflict) { $edge.OwnerEvidence = 'Conflicting qualified owners'; continue }
+            $owner = Get-FieldProof $entry $edge
+            if (-not $owner) { continue }
+            $proof = $fieldTypes[$nameKey + [char]0 + $owner.DependsOnTable.Trim()]
+            if ($proof.Conflict) { $edge.OwnerEvidence = 'Conflicting qualified types'; continue }
+            $edge.DependsOnTable = $owner.DependsOnTable
+            $edge.TableRole = 'Inferred owner'
+            $edge.OwnerEvidence = Get-ProofLocation $owner $edge
+            $edge.OwnerQueryId = $owner.QueryId
+            $edge.OwnerAppName = $owner.AppName
+        }
+        # Type lookup always includes the table. A matching field name alone cannot supply a type.
+        if ($edge.PossibleTypes -ne 'Column | Measure') { continue }
+        $typeEntry = $fieldTypes[$nameKey + [char]0 + $edge.DependsOnTable.Trim()]
+        $proof = Get-FieldProof $typeEntry $edge
+        if (-not $proof) { continue }
+        $edge.DependsOnType = $proof.DependsOnType
+        $edge.PossibleTypes = $proof.DependsOnType
         $edge.TypeBasis = 'Same model and qualified name'
-        $edge.Detail = 'Source only. Stronger app syntax for this exact model, table and field supports the inferred type.'
+        $edge.TypeSource = Get-ProofLocation $proof $edge
+        $edge.TypeQueryId = $proof.QueryId
+        $edge.TypeAppName = $proof.AppName
+        $edge.Detail = "The type comes from $($edge.TypeSource). The model was unavailable for verification."
+    }
+
+    # The governance model filters on a single DependsOnType. Export the other searchable
+    # type only when a real table is known. Both choices represent ONE source reference.
+    if ($ExpandSearchTypes) {
+        $statusIndex = @{}
+        foreach ($statusRow in $statuses) { $statusIndex[$statusRow.QueryId] = $statusRow }
+        $searchRows = [Collections.Generic.List[object]]::new()
+        foreach ($edge in $edges) {
+            $searchRows.Add($edge)
+            if ($edge.Resolution -ne 'Inferred' -or $edge.PossibleTypes -ne 'Column | Measure' -or
+                [string]::IsNullOrWhiteSpace($edge.DependsOnTable) -or [string]::IsNullOrWhiteSpace($edge.DependsOn) -or
+                $edge.DependsOnType -notin @('Column','Measure') -or $edge.DependsOnTable -match '\{runtime\}|\$\{|^__.*__$') { continue }
+            $edge.SearchTypeRole = 'Preferred'
+            $other = $edge.PSObject.Copy()
+            $other.DependsOnType = if ($edge.DependsOnType -eq 'Column') { 'Measure' } else { 'Column' }
+            $other.SearchTypeRole = 'Alternative'
+            $other.TypeBasis = 'Alternative type for the same reference'
+            $other.EvidenceLevel = 'Review'
+            $other.ScopeNote = ('Type uncertain. Count this ReferenceId once. ' + $edge.ScopeNote).Trim()
+            $searchRows.Add($other)
+            $statusIndex[$edge.QueryId].ReviewRows++
+        }
+        $edges = $searchRows
     }
     [PSCustomObject]@{ Queries = $queryRows.ToArray(); Dependencies = $edges.ToArray(); Status = $statuses.ToArray() }
 }
@@ -4789,7 +5055,7 @@ function Export-FabricAppQueryDependencyDetail {
 
     $ErrorActionPreference = 'Stop'
     $result = if ($Queries.Count -gt 0) {
-        Get-FabricAppQueryDependencies -Queries $Queries -ModelObjects $ModelObjects -AppModels $Models -Datasets $Datasets
+        Get-FabricAppQueryDependencies -Queries $Queries -ModelObjects $ModelObjects -AppModels $Models -Datasets $Datasets -ExpandSearchTypes
     }
     else {
         [PSCustomObject]@{ Queries = @(); Dependencies = @(); Status = @() }

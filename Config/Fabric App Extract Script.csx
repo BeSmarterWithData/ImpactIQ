@@ -85,6 +85,10 @@ class FaQuery
     public int Column;
     public List<string> ConnectionAliases = new List<string>();
     public string UnexpandedSource = "";
+    public JObject Placement;
+    public string Construction = "";
+    public string RouteCondition = "";
+    public List<string[]> ResultLabels;
 }
 
 // Behaviour switches. Improved resolves minified names by scope and recognises value-only helpers and JavaScript
@@ -775,7 +779,155 @@ class FaParser
         FaParser parser = new FaParser();
         parser.src = source;
         parser.requireBindings = requireBindings;
-        return parser.Run();
+        FaCatalog result = parser.Run();
+        if (FaOptions.Improved) parser.ReadVisualBindings(result);
+        return result;
+    }
+
+    // Read only direct properties, skipping nested expressions with the existing delimiter index.
+    // A computed/spread object can override its own properties, so leave it to ordinary DAX discovery.
+    Dictionary<string, int> StaticProperties(int open)
+    {
+        var properties = new Dictionary<string, int>(StringComparer.Ordinal);
+        int end = FindClose(open);
+        if (!CIs(open, "{") || K(open) != "punct" || end < 0) return properties;
+        for (int i = open + 1; i < end; i++)
+        {
+            if (K(i) == "punct" && CIs(i, ",")) continue;
+            if (!(K(i) == "word" || IsStringValue(i)) || !CIs(i + 1, ":") || properties.ContainsKey(V(i)))
+                return new Dictionary<string, int>();
+            string key = V(i);
+            int value = i + 2;
+            i = value;
+            while (i < end && !(K(i) == "punct" && CIs(i, ",")))
+            {
+                int close = FindClose(i);
+                if (close > i && close < end) i = close;
+                i++;
+            }
+            // Only an entire literal, object, array or negated boolean is safe to read as metadata.
+            if (i == value + 1 || FindClose(value) == i - 1 || (i == value + 2 && CIs(value, "!")))
+                properties.Add(key, value);
+        }
+        return properties;
+    }
+
+    int PropertyIndex(Dictionary<string, int> props, string key)
+    {
+        int index;
+        return props.TryGetValue(key, out index) ? index : -1;
+    }
+
+    string PropertyText(Dictionary<string, int> props, string key)
+    {
+        int index = PropertyIndex(props, key);
+        return IsStringValue(index) ? V(index) : "";
+    }
+
+    string PropertyFlag(Dictionary<string, int> props, string key)
+    {
+        int index = PropertyIndex(props, key);
+        if (index < 0) return "";
+        if (CIs(index, "true") || (CIs(index, "!") && CIs(index + 1, "0"))) return "True";
+        if (CIs(index, "false") || (CIs(index, "!") && CIs(index + 1, "1"))) return "False";
+        return "";
+    }
+
+    IEnumerable<int> ArrayObjects(Dictionary<string, int> props, string key)
+    {
+        int open = PropertyIndex(props, key);
+        if (!CIs(open, "[") || K(open) != "punct") yield break;
+        int end = FindClose(open);
+        for (int i = open + 1; i < end; i++)
+        {
+            int close = FindClose(i);
+            if (close < 0) continue;
+            if (close >= end) yield break;
+            if (CIs(i, "{") && (i == open + 1 || CIs(i - 1, ",")) && (close + 1 == end || CIs(close + 1, ","))) yield return i;
+            i = close;
+        }
+    }
+
+    // A nested report layout is stronger evidence than matching independent strings in a catalog.
+    // Never attribute a field to a different visual or use a display name to choose a model.
+    void ReadVisualBindings(FaCatalog catalog)
+    {
+        if (!src.Contains("visuals") || !src.Contains("fields")) return;
+        var additions = new List<FaQuery>();
+        var consumed = new HashSet<int>();
+        var parents = new Stack<int>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            while (parents.Count > 0 && FindClose(parents.Peek()) <= i) parents.Pop();
+            if (K(i) == "punct" && CIs(i, "{") && FindClose(i) > i) parents.Push(i);
+            if (!CIs(i, "visuals") || !CIs(i + 1, ":") || !CIs(i + 2, "[") || parents.Count == 0) continue;
+            var page = StaticProperties(parents.Peek());
+            if (PropertyIndex(page, "visuals") != i + 2) continue;
+            var report = parents.Count > 1 ? StaticProperties(parents.ElementAt(1)) : new Dictionary<string, int>();
+            int pages = PropertyIndex(report, "pages");
+            if (pages < 0 || FindClose(pages) < i) report.Clear();
+            var containers = new List<int>(ArrayObjects(page, "visuals"));
+            containers.Add(-1); // page filters
+            foreach (int visualIndex in containers)
+            {
+                var visual = StaticProperties(visualIndex);
+                var owner = visualIndex < 0 ? page : visual;
+                foreach (string bucket in new string[] { "fields", "filters" })
+                {
+                    if (visualIndex < 0 && bucket == "fields") continue;
+                    foreach (int objectIndex in ArrayObjects(owner, bucket))
+                    {
+                        var data = StaticProperties(objectIndex);
+                        bool filter = bucket == "filters";
+                        string kind = filter ? "" : PropertyText(data, "kind");
+                        string table = filter ? "" : PropertyText(data, "table");
+                        string name = filter ? "" : PropertyText(data, "name");
+                        string expression = PropertyText(data, filter ? "dax" : "expression");
+                        if (filter && (expression.Length == 0 || !expression.Contains("["))) continue;
+                        if (!filter && (!FaPs.In(kind, "column", "measure", "aggregate") || table.Length == 0 || name.Length == 0)) continue;
+                        FaQuery q = new FaQuery();
+                        q.Start = tokens[objectIndex].Start;
+                        q.End = tokens[FindClose(objectIndex)].End;
+                        q.Symbol = (filter ? "visual_filter_" : "visual_field_") + q.Start;
+                        q.Evidence = filter ? "VisualFilter" : "VisualBinding";
+                        q.Text = filter ? expression : "'" + table.Replace("'", "''") + "'[" + name.Replace("]", "]]") + "]";
+                        if (!filter && expression != q.Text) q.UnexpandedSource = expression;
+                        q.Placement = new JObject();
+                        q.Placement["report"] = PropertyText(report, "name");
+                        q.Placement["page"] = PropertyText(page, "name");
+                        q.Placement["pageId"] = PropertyText(page, "id");
+                        q.Placement["visualId"] = PropertyText(visual, "id");
+                        q.Placement["visualType"] = PropertyText(visual, "type");
+                        q.Placement["role"] = filter ? (visualIndex < 0 ? "Page filter" : "Visual filter") : PropertyText(data, "role");
+                        q.Placement["label"] = PropertyText(data, "label");
+                        q.Placement["kind"] = kind;
+                        q.Placement["hidden"] = PropertyFlag(page, "hidden");
+                        q.Placement["blocked"] = PropertyFlag(visual, "blocked");
+                        foreach (var level in new [] { data, visual, page, report })
+                        {
+                            string connection = PropertyText(level, "connection");
+                            if (connection.Length > 0) { q.ConnectionAliases.Add(connection); break; }
+                        }
+                        // Suppress only literal mirrors within this successfully decoded placement.
+                        foreach (string prop in filter ? new [] { "dax" } : new [] { "expression", "sourceExpression", "columnRef", "sourceColumnRef" })
+                        {
+                            int index = PropertyIndex(data, prop);
+                            if (IsStringValue(index)) consumed.Add(tokens[index].Start);
+                        }
+                        additions.Add(q);
+                    }
+                }
+            }
+        }
+        if (additions.Count == 0) return;
+        int cursor = 0, line = 1, start = 0;
+        foreach (FaQuery q in additions.OrderBy(x => x.Start))
+        {
+            while (cursor < q.Start) { if (src[cursor++] == '\n') { line++; start = cursor; } }
+            q.Line = line;
+            q.Column = q.Start - start + 1;
+        }
+        catalog.Queries = catalog.Queries.Where(q => !consumed.Contains(q.Start)).Concat(additions).OrderBy(q => q.Start).ToList();
     }
 
     // Token accessors mirror PowerShell: an index outside the list yields $null, which equals nothing.
@@ -882,6 +1034,9 @@ class FaParser
             }
             isQuery = QueryHeadWithVar.IsMatch(remaining);
         }
+        bool scopePrefix = FaOptions.Improved && !isQuery && text.TrimStart().StartsWith("__", StringComparison.Ordinal) &&
+            Regex.IsMatch(text, @"^\s*__[A-Z][A-Z0-9_]*__\s+EVALUATE\b", RegexOptions.CultureInvariant);
+        if (scopePrefix) isQuery = true;
         string fragmentEvidence = "";
         bool shortQualifiedField = false;
         if (!isQuery && text.Length > 2 && text.IndexOf('[') >= 0)
@@ -915,6 +1070,7 @@ class FaParser
             FaQuery query = new FaQuery();
             query.Symbol = symbol;
             query.Evidence = fragmentEvidence.Length > 0 ? fragmentEvidence : (expressions.Count > 0 ? "DynamicTemplate" : "StaticCandidate");
+            if (scopePrefix) query.Evidence = "ScopedTemplate";
             query.Text = text.Trim();
             query.Expressions = new List<string>(expressions);
             query.Start = start;
@@ -1122,6 +1278,58 @@ class FaParser
                 }
             }
             catch (Exception) { } // Nonliteral objects do not supply static model IDs.
+        }
+    }
+
+    // A folded expression keeps the first literal's offset for existing route tracing.
+    // Only complete, bounded constant expressions qualify. Never execute app code.
+    void FoldLiteralQueries()
+    {
+        if (src.IndexOf("EVALUATE", StringComparison.OrdinalIgnoreCase) < 0 &&
+            src.IndexOf("DEFINE", StringComparison.OrdinalIgnoreCase) < 0) return;
+        var consumed = new HashSet<int>();
+        var replacements = new List<FaQuery>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (!IsStringValue(i) || !QueryHead.IsMatch(V(i))) continue;
+            bool array = CIs(i - 1, "[") && K(i - 1) == "punct";
+            int open = array ? i - 1 : i;
+            if (open > 0 && !CIn(open - 1, "=", ":", "(", ",", "return", "=>")) continue;
+            int last = i, length = V(i).Length;
+            var pieces = new List<string> { V(i) };
+            while (pieces.Count < 512 && length <= 262144 && CIs(last + 1, array ? "," : "+") &&
+                K(last + 1) == "punct" && IsStringValue(last + 2))
+            {
+                last += 2;
+                pieces.Add(V(last));
+                length += V(last).Length;
+            }
+            if (pieces.Count < 2 || length > 262144) continue;
+            int after = last + 1;
+            string separator = "";
+            if (array)
+            {
+                if (CIs(after, ",")) after++;
+                if (after != FindClose(open) || !CIs(after + 1, ".") || !CIs(after + 2, "join") ||
+                    !CIs(after + 3, "(") || !IsStringValue(after + 4) || V(after + 4).Length > 16 ||
+                    !CIs(after + 5, ")")) continue;
+                separator = V(after + 4);
+                after += 6;
+            }
+            if (after < tokens.Count && !CIn(after, ";", ",", ")", "}", "]")) continue;
+            string text = string.Join(separator, pieces.ToArray()).Trim();
+            if (!QueryHead.IsMatch(text) || text.IndexOf('[') < 0 || text.Contains("$" + "{")) continue;
+            for (int j = i; j <= last; j += 2) consumed.Add(tokens[j].Start);
+            replacements.Add(new FaQuery {
+                Start = tokens[i].Start, End = tokens[i].End, Text = text, Evidence = "StaticCandidate",
+                Symbol = "composed_" + tokens[i].Start, Construction = array ? "Literal array join" : "Literal concatenation"
+            });
+            i = last;
+        }
+        if (replacements.Count > 0)
+        {
+            queries.RemoveAll(q => consumed.Contains(q.Start));
+            queries.AddRange(replacements);
         }
     }
 
@@ -1366,8 +1574,9 @@ class FaParser
     FaCatalog Run()
     {
         ReadCode(false);
-        BuildTokenIndexes();
         BuildDelimiterIndexes();
+        if (FaOptions.Improved) FoldLiteralQueries();
+        BuildTokenIndexes();
         BuildAliasVariablesAndFunctions();
         ReadMappings();
         ReadColumnAliases();
@@ -3523,7 +3732,11 @@ class FaParser
             FaRouteNode node = routePendingExpressions.Dequeue();
             if (node.Kind == "alias")
             {
-                if (node.End != node.Start + 1) continue;
+                if (node.End != node.Start + 1)
+                {
+                    if (FaOptions.Improved) AddConditionalAliases(node);
+                    continue;
+                }
                 if (IsStringValue(node.Start))
                 {
                     if (IdentifierValue.IsMatch(tokens[node.Start].Value)) AddRouteValue(node, "alias|" + tokens[node.Start].Value);
@@ -3559,6 +3772,11 @@ class FaParser
                     continue;
                 }
                 FaRouteSymbol<FaArg> declaration = FindRouteSymbol<FaArg>(token.Value, node.Scope, routeDeclarations);
+                if (declaration != null && hasConnectorForwarder && node.Kind == "query" && CIs(cursor + 1, "("))
+                {
+                    FaNameDecl actual = ResolveName(token.Value, token.Start);
+                    if (actual != null && actual.Keyword == "function") declaration = null;
+                }
                 if (declaration != null)
                 {
                     FaRouteNode child = GetRouteExpression(declaration.Value.Start, declaration.Value.End, declaration.Scope, node.Kind);
@@ -3567,7 +3785,7 @@ class FaParser
                 }
                 if (node.Kind == "query" && cursor + 1 < node.End && Is(cursor + 1, "("))
                 {
-                    FaRouteSymbol<List<string>> builder = FindRouteSymbol<List<string>>(token.Value, node.Scope, routeBuilders);
+                    FaRouteSymbol<List<string>> builder = FindRouteBuilder(token, node.Scope);
                     if (builder != null && builder.Value.Count == 1)
                     {
                         string builderScope = builder.Value[0];
@@ -3621,6 +3839,160 @@ class FaParser
             if (defaultRange != null) return GetRouteValues(defaultRange.Start, defaultRange.End, routeParents[call.Callee], kind);
         }
         return result;
+    }
+
+    // Require the same simple test in the same descriptor. Independent switches stay separate.
+    bool SplitSelector(FaArg range, out string test, out FaArg left, out FaArg right)
+    {
+        test = "";
+        left = right = null;
+        int i = range.Start;
+        if (K(i) != "word") return false;
+        test = V(i++);
+        while (i + 1 < range.End && CIs(i, ".") && K(i + 1) == "word")
+        {
+            test += "." + V(i + 1);
+            i += 2;
+        }
+        if (!CIs(i, "?") || i + 3 >= range.End) return false;
+        int colon = -1;
+        for (int p = i + 1; p < range.End; p++)
+        {
+            if (K(p) != "punct") continue;
+            int close = FindClose(p);
+            if (close > p && close < range.End) { p = close; continue; }
+            if (CIs(p, "?")) return false;
+            if (CIs(p, ":")) { if (colon >= 0) return false; colon = p; }
+        }
+        if (colon < i + 2 || colon + 1 >= range.End) return false;
+        left = new FaArg { Start = i + 1, End = colon };
+        right = new FaArg { Start = colon + 1, End = range.End };
+        return true;
+    }
+
+    bool PairSelectors(FaArg alias, FaArg dax, string scope)
+    {
+        string a, b;
+        FaArg yes, no, qYes, qNo;
+        if (!SplitSelector(alias, out a, out yes, out no) || !SplitSelector(dax, out b, out qYes, out qNo) || a != b)
+            return false;
+        if (yes.End != yes.Start + 1 || no.End != no.Start + 1 || !IsStringValue(yes.Start) || !IsStringValue(no.Start))
+            return false;
+        var trueQueries = GetRouteValues(qYes.Start, qYes.End, scope, "query");
+        var falseQueries = GetRouteValues(qNo.Start, qNo.End, scope, "query");
+        if (trueQueries.Count == 0 || falseQueries.Count == 0 ||
+            trueQueries.Concat(falseQueries).Any(x => !x.StartsWith("query|", StringComparison.Ordinal))) return false;
+        foreach (string value in trueQueries) queryAliases[int.Parse(value.Substring(6))].Add(V(yes.Start));
+        foreach (string value in falseQueries) queryAliases[int.Parse(value.Substring(6))].Add(V(no.Start));
+        foreach (string value in trueQueries.Concat(falseQueries)) branchSites.Add(int.Parse(value.Substring(6)));
+        return true;
+    }
+    HashSet<int> branchSites = new HashSet<int>();
+    HashSet<int> overrideSites = new HashSet<int>();
+
+    // Bind static result keys only within the descriptor supplying the query. These hints
+    // can help a user locate an output. They never create additional model objects.
+    void ReadResultLabels(FaArg meta, List<string> sites)
+    {
+        if (meta.Start >= meta.End || !sites.Any(s => s.StartsWith("query|", StringComparison.Ordinal))) return;
+        int start = meta.Start;
+        if (K(start) == "word" && meta.End == start + 1)
+        {
+            FaRouteSymbol<FaArg> decl = FindRouteSymbol<FaArg>(V(start), RouteScope(tokens[start].Start), routeDeclarations);
+            if (decl == null || decl.Value.End != FindClose(decl.Value.Start) + 1) return;
+            int owner = FindLiteralDeclaration(V(start), tokens[start].Start);
+            if (owner < 0 || owner + 2 != decl.Value.Start) return;
+            start = decl.Value.Start;
+        }
+        else if (meta.End != FindClose(start) + 1) return;
+        if (!CIs(start, "{")) return;
+        foreach (var member in StaticProperties(start))
+        {
+            string key = member.Key;
+            if (key.IndexOf('[') < 0 || !key.EndsWith("]", StringComparison.Ordinal) || key.Length > 1024) continue;
+            string label = PropertyText(StaticProperties(member.Value), "displayName");
+            if (label.Length == 0 || label.Length > 1024) continue;
+            foreach (string site in sites)
+            {
+                if (!site.StartsWith("query|", StringComparison.Ordinal)) continue;
+                int position = int.Parse(site.Substring(6));
+                List<string[]> labels;
+                if (!resultLabels.TryGetValue(position, out labels)) resultLabels[position] = labels = new List<string[]>();
+                if (labels.Count < 512) labels.Add(new string[] { key, label });
+            }
+        }
+    }
+    Dictionary<int,List<string[]>> resultLabels = new Dictionary<int,List<string[]>>();
+
+    // Only accept a complete two-literal selector. Both branches are candidates, even if
+    // the test looks constant. The environment performing the extraction never runs app code.
+    void AddConditionalAliases(FaRouteNode node)
+    {
+        int first = node.Start, end = node.End;
+        if (K(first) == "word" && CIs(first + 1, "(") && FindClose(first + 1) == end - 1)
+        {
+            FaRouteParameter[] args;
+            if (routeParameters.TryGetValue(node.Scope, out args) && args.Any(p => p.Name == V(first))) return;
+            FaRouteSymbol<List<string>> callee = FindRouteSymbol<List<string>>(V(first), node.Scope, routeBuilders);
+            if (callee == null || callee.Value.Count != 1) return;
+            FaRange fn = routeFunctions[callee.Value[0]];
+            if (!CIs(fn.OpenIndex + 1, "return")) return;
+            first = fn.OpenIndex + 2;
+            end = fn.CloseIndex;
+            if (CIs(end - 1, ";")) end--;
+        }
+        if (end - first < 5 || !CIs(end - 4, "?") || !CIs(end - 2, ":") ||
+            !IsStringValue(end - 3) || !IsStringValue(end - 1)) return;
+        for (int i = first; i < end - 4; i++)
+            if (K(i) == "punct" && CIn(i, "?", ":", ";", ",")) return;
+        string left = V(end - 3), right = V(end - 1);
+        if (left.Length == 0 || right.Length == 0 || left.Contains("\0") || right.Contains("\0")) return;
+        AddRouteValue(node, "alias|" + left);
+        AddRouteValue(node, "alias|" + right);
+    }
+
+    bool hasConnectorForwarder;
+
+    // Anonymous library closures often reuse the short names of app functions.
+    // Follow duplicate names only if the block-aware declaration resolver proves one owner.
+    FaRouteSymbol<List<string>> FindRouteBuilder(FaTok token, string scope)
+    {
+        FaRouteSymbol<List<string>> candidates = FindRouteSymbol<List<string>>(token.Value, scope, routeBuilders);
+        if (candidates == null || candidates.Value.Count <= 1 || !hasConnectorForwarder) return candidates;
+        FaNameDecl declaration = ResolveName(token.Value, token.Start);
+        if (declaration == null || declaration.Keyword != "function") return null;
+        string key = tokens[declaration.Index - 1].Start.ToString();
+        if (!candidates.Value.Contains(key)) return null;
+        return new FaRouteSymbol<List<string>> { Scope = candidates.Scope, Value = new List<string> { key } };
+    }
+
+    // Recognize a wrapper that selects a connector by parameter and forwards another
+    // parameter to that same client's executeQuery. Reuse the existing scoped call graph.
+    void AddConnectorCall(int call, string scope)
+    {
+        FaRouteParameter[] args;
+        if (!routeParameters.TryGetValue(scope, out args) || args.Length < 2 ||
+            !CIs(call - 1, ".") || K(call - 2) != "word" || !CIs(call + 1, "(") ||
+            !CIs(call + 2, "{") || !CIs(call + 3, "query") || !CIs(call + 4, ":") ||
+            K(call + 5) != "word" || !CIs(call + 6, "}")) return;
+        int queryIndex = Array.FindIndex(args, p => p.Name == V(call + 5));
+        if (queryIndex < 0) return;
+        int start = routeFunctions[scope].OpenIndex + 1;
+        string client = V(call - 2);
+        for (int i = call - 3; i >= start; i--)
+        {
+            if (!CIs(i, client) || !CIs(i + 1, "=") || K(i) != "word" || RouteScope(tokens[i].Start) != scope) continue;
+            if (K(i + 2) != "word" || !CIs(i + 3, "[") || K(i + 4) != "word" || !CIs(i + 5, "]") ||
+                !CIn(i + 6, ";", ",", "}")) return;
+            int aliasIndex = Array.FindIndex(args, p => p.Name == V(i + 4));
+            if (aliasIndex < 0 || aliasIndex == queryIndex) return;
+            FaArg source;
+            if (!routeDeclarations.TryGetValue(scope + "\0" + V(i + 2), out source) ||
+                !CIs(source.End - 2, ".") || !CIs(source.End - 1, "connectors")) return;
+            hasConnectorForwarder = true;
+            routeSummaries[scope].Add("parameter|" + aliasIndex + "\0parameter|" + queryIndex);
+            return;
+        }
     }
 
     // Tracks query and connection parameters together through Rayfin hooks, including declared defaults and
@@ -3686,18 +4058,22 @@ class FaParser
         }
         for (int index = 0; index < tokens.Count - 4; index++)
         {
+            if (FaOptions.Improved && K(index) == "word" && CIs(index, "executeQuery"))
+                AddConnectorCall(index, RouteScope(tokens[index].Start));
             if (K(index) != "punct" || !Is(index, "{")) continue;
             string scope = RouteScope(tokens[index].Start);
-            if (!routeSummaries.ContainsKey(scope)) continue;
+            if (!routeSummaries.ContainsKey(scope) && !(FaOptions.Improved && scope == "-1" &&
+                (CIs(index + 1, "connection") || CIs(index + 1, "query")))) continue;
             Dictionary<string, FaArg> properties = new Dictionary<string, FaArg>(StringComparer.Ordinal);
             int cursor = index + 1;
-            bool closed = false;
+            bool closed = false, mayOverride = false;
             while (cursor < tokens.Count)
             {
                 if (Is(cursor, "}")) { closed = true; break; }
                 if (FaOptions.Improved && Is(cursor, ".") && Is(cursor + 1, ".") && Is(cursor + 2, "."))
                 {
-                    // `{ connection: a, query: b, ...options }`: the spread cannot override the properties read here.
+                    // A later spread may replace either property at runtime.
+                    if (properties.ContainsKey("connection") || properties.ContainsKey("query")) mayOverride = true;
                     cursor = valueEndByStart[cursor + 3];
                     if (cursor < tokens.Count && Is(cursor, ",")) cursor++;
                     else if (cursor >= tokens.Count || !Is(cursor, "}")) break;
@@ -3719,6 +4095,14 @@ class FaParser
             FaArg queryRange = properties["query"];
             List<string> aliases = GetRouteValues(aliasRange.Start, aliasRange.End, scope, "alias");
             List<string> queryValues = GetRouteValues(queryRange.Start, queryRange.End, scope, "query");
+            if (FaOptions.Improved)
+            {
+                if (mayOverride)
+                    foreach (string key in queryValues)
+                        if (key.StartsWith("query|", StringComparison.Ordinal)) overrideSites.Add(int.Parse(key.Substring(6)));
+                if (properties.ContainsKey("columnMetadata") && !mayOverride) ReadResultLabels(properties["columnMetadata"], queryValues);
+                if (!mayOverride && aliases.Count == 2 && PairSelectors(aliasRange, queryRange, scope)) continue;
+            }
             foreach (string alias in aliases)
             {
                 foreach (string queryValue in queryValues)
@@ -3727,7 +4111,7 @@ class FaParser
                     {
                         queryAliases[int.Parse(queryValue.Substring(6))].Add(alias.Substring(6));
                     }
-                    else routeSummaries[scope].Add(alias + "\0" + queryValue);
+                    else if (routeSummaries.ContainsKey(scope)) routeSummaries[scope].Add(alias + "\0" + queryValue);
                 }
             }
         }
@@ -3740,7 +4124,7 @@ class FaParser
             if (token.Kind != "word" || !wrapperNames.Contains(token.Value) || !Is(index + 1, "(") ||
                 (index > 0 && CIn(index - 1, "function", ".", "?."))) continue;
             string scope = RouteScope(token.Start);
-            FaRouteSymbol<List<string>> builder = FindRouteSymbol<List<string>>(token.Value, scope, routeBuilders);
+            FaRouteSymbol<List<string>> builder = FindRouteBuilder(token, scope);
             if (builder != null && builder.Value.Count == 1 && routeSummaries.ContainsKey(builder.Value[0]))
             {
                 string callee = builder.Value[0];
@@ -3848,6 +4232,9 @@ class FaParser
                 foreach (string alias in ownerAliases.Items) aliasSet.Add(alias);
             }
             query.ConnectionAliases = FaPs.SortedIgnoreCase(aliasSet.Items);
+            if (overrideSites.Contains(query.Start)) query.RouteCondition = "Possible spread override";
+            else if (branchSites.Contains(query.Start)) query.RouteCondition = "Paired conditional";
+            resultLabels.TryGetValue(query.Start, out query.ResultLabels);
         }
     }
 
@@ -3898,8 +4285,9 @@ static class FaAssetScan
     public static bool NeedsParsing(string source)
     {
         string text = Escapes.Replace(source, new MatchEvaluator(Decode));
-        bool needsParsing = DaxHeader.IsMatch(text) || ModelOrField.IsMatch(text);
-        if (needsParsing) return true;
+        bool needsParsing = DaxHeader.IsMatch(text) || ModelOrField.IsMatch(text) || (text.Contains("visuals") && text.Contains("fields"));
+        if (needsParsing || (FaOptions.Improved && text.IndexOf("EVALUATE", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            (text.Contains(".join(") || text.Contains("+")))) return true;
         // Inspect literals cheaply rather than mistaking JavaScript's define() or array indexing for DAX.
         foreach (Match literal in Literal.Matches(source))
         {
@@ -4056,6 +4444,10 @@ static class FabricAppExtractor
     {
         JObject json = new JObject();
         json["symbol"] = query.Symbol;
+        if (query.Construction.Length > 0) json["construction"] = query.Construction;
+        if (query.RouteCondition.Length > 0) json["routeCondition"] = query.RouteCondition;
+        if (query.ResultLabels != null) json["resultLabels"] = JArray.FromObject(query.ResultLabels);
+        if (query.Placement != null) json["placement"] = query.Placement;
         json["evidence"] = query.Evidence;
         json["text"] = query.Text;
         json["expressions"] = new JArray(query.Expressions.ToArray());
@@ -4086,7 +4478,7 @@ static class FabricAppExtractor
         foreach (string file in Directory.EnumerateFiles(frontendRoot, "*", SearchOption.AllDirectories))
         {
             string extension = Path.GetExtension(file);
-            if (FaPs.In(extension, ".js", ".mjs") && file.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0) files.Add(file);
+            if (FaPs.In(extension, ".js", ".mjs", ".cjs") && file.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0) files.Add(file);
         }
         foreach (string file in files.OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase))
         {
@@ -4208,6 +4600,7 @@ static class FabricAppExtractor
             {
                 JObject model = new JObject();
                 model["connectionAlias"] = mapping.Alias;
+                model["sourcePath"] = asset.Path;
                 model["modelWorkspaceId"] = mapping.WorkspaceId;
                 model["modelId"] = mapping.ModelId;
                 modelJson.Add(model);
@@ -4232,6 +4625,8 @@ static class FabricAppExtractor
             json["columnAliases"] = aliasJson;
             assetJson.Add(json);
         }
+        result["eligibleAssets"] = files.Count;
+        result["unvisitedAssets"] = pending.Count;
         result["assetCount"] = assetCount;
         result["failedAssets"] = failedAssets;
         result["filteredAssets"] = filteredAssets;

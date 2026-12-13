@@ -3825,8 +3825,21 @@ function Get-FabricAppDaxReferences {
                 if ($IsFragment) { continue }
                 throw [FormatException]::new('Unbalanced DAX parentheses.')
             }
-            $frames[$frames.Count - 1].End = $index
+            $completed = $frames[$frames.Count - 1]
+            $completed.End = $index
             $frames.RemoveAt($frames.Count - 1)
+            # FILTER and CALCULATETABLE return rows from their first table. Carry that
+            # table into the caller only when the whole input argument is this call.
+            # A predicate, projection, join or second argument must not supply an owner.
+            if ($frames.Count -and $completed.Table -and $completed.Function -in @('FILTER','CALCULATETABLE') -and
+                $next.Kind -eq 'punct' -and $next.Value -in @(',',')')) {
+                $parent = $frames[$frames.Count - 1]
+                if ($parent.Argument -eq 0 -and $completed.Start -eq ($parent.Start + 2) -and
+                    $parent.Function -in @('FILTER','CALCULATETABLE','SELECTCOLUMNS','ADDCOLUMNS','SUMX','AVERAGEX',
+                        'MINX','MAXX','COUNTX','COUNTAX','PRODUCTX','CONCATENATEX','RANKX','GENERATE')) {
+                    $parent.Table = $completed.Table
+                }
+            }
             continue
         }
         $frame = if ($frames.Count) { $frames[$frames.Count - 1] } else { $null }

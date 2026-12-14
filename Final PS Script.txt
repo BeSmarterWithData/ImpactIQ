@@ -2475,6 +2475,279 @@ function Get-FabricAppBackupPath {
     Join-Path $root ($labels -join ' ~ ')
 }
 
+# Read the settings as data only. Rayfin exports use both indented and
+# indentationless lists, and both named and list-style connectors.
+function Read-FabricAppRayfin {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$BackupPath, [switch]$ConnectorsOnly)
+    $ErrorActionPreference = 'Stop'
+    $path = Join-Path $BackupPath 'rayfin.yml'
+    if (-not [IO.File]::Exists($path)) { $path = Join-Path $BackupPath 'rayfin.yaml' }
+    if (-not [IO.File]::Exists($path)) { throw [IO.FileNotFoundException]::new('No saved Rayfin configuration.') }
+    $lines = [IO.File]::ReadAllLines($path)
+    if ($ConnectorsOnly) {
+        # Keep model discovery independent of optional settings elsewhere in the file.
+        $inside = $false
+        $lines = @(foreach ($line in $lines) {
+            if ($line -cmatch '^[^\s#-]') { $inside = $line -cmatch '^(?:connectors|"connectors"|''connectors'')\s*:' }
+            if ($inside) { $line }
+        })
+    }
+    $tokens = [Collections.Generic.List[object]]::new()
+    $state = @{ Position = 0 }
+    $pair = [regex]::new('^(?<key>"(?:\\.|[^"\\])*"|''(?:''''|[^''])*''|[^:#"'']+?)\s*:(?:\s+|$)(?<value>.*)$')
+    $quoted = '"(?:\\.|[^"\\])*"|''(?:''''|[^''])*'''
+    function Read-Text([string]$Value) {
+        $v = $Value.Trim()
+        if ($v -cmatch '^''((?:''''|[^''])*)''$') { return $Matches[1].Replace("''","'") }
+        if ($v.StartsWith('"')) { return (ConvertFrom-Json -InputObject $v -ErrorAction Stop) }
+        if ($v -match '^[&*!|>''%@]|^<<$') { throw 'Unsupported YAML value.' }
+        return $v
+    }
+    function Read-Value([string]$Text, [int]$Depth) {
+        if ($Depth -gt 48) { throw 'Too many nested settings.' }
+        $v = $Text.Trim()
+        if ($v -notmatch '^[\[{]') { return Read-Text $v }
+        $map = $v.StartsWith('{')
+        if (($map -and -not $v.EndsWith('}')) -or (-not $map -and -not $v.EndsWith(']'))) { throw 'Incomplete collection.' }
+        $values = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        $items = [Collections.Generic.List[object]]::new()
+        $body = $v.Substring(1,$v.Length-2) + ','
+        $level = 0
+        $start = 0
+        foreach ($part in [regex]::Matches($body, $quoted + '|[\[\]{},]')) {
+            if ($part.Value.Length -gt 1) { continue }
+            if ($part.Value -in @('[','{')) { $level++; continue }
+            if ($part.Value -in @(']','}')) { $level--; continue }
+            if ($level -ne 0) { continue }
+            $piece = $body.Substring($start, $part.Index-$start).Trim()
+            $start = $part.Index+1
+            if (-not $piece) { continue }
+            if ($map) {
+                $match = $pair.Match($piece)
+                if (-not $match.Success) { throw 'Invalid mapping.' }
+                $values.Add((Read-Text $match.Groups['key'].Value), (Read-Value $match.Groups['value'].Value ($Depth+1)))
+            }
+            else { $items.Add((Read-Value $piece ($Depth+1))) }
+        }
+        if ($level -ne 0) { throw 'Unbalanced collection.' }
+        if ($map) { return $values }
+        return ,$items.ToArray()
+    }
+    # Make "- name: x" equivalent to a sequence item followed by an indented mapping.
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        $line = $lines[$i]
+        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#') -or $line.Trim() -eq '...') { continue }
+        if ($line -match '^ *\t') { throw 'Invalid indentation.' }
+        if ($line.Trim() -eq '---' -and -not $tokens.Count) { continue }
+        $indent = $line.Length - $line.TrimStart().Length
+        $text = $line.Trim()
+        foreach ($part in [regex]::Matches($text, $quoted + '|\s+#.*$')) {
+            if ($part.Value.TrimStart().StartsWith('#')) { $text = $text.Substring(0,$part.Index).TrimEnd(); break }
+        }
+        if ($text -match '^-(?:\s+|$)') {
+            $tokens.Add(@{ Indent = $indent; List = $true })
+            $indent += $Matches[0].Length
+            $text = $text.Substring($Matches[0].Length)
+            if (-not $text) { continue }
+        }
+        $match = $pair.Match($text)
+        $key = $null
+        if ($match.Success -and $text -notmatch '^[\[{]') {
+            $key = Read-Text $match.Groups['key'].Value
+            if (-not $key) { throw 'Empty setting name.' }
+            $text = $match.Groups['value'].Value.Trim()
+        }
+        $token = @{ Indent = $indent; Key = $key; Text = $text }
+        if ($text -match '^[|>][+-]?$') {
+            $block = [Collections.Generic.List[string]]::new()
+            $margin = 0
+            while ($i+1 -lt $lines.Length) {
+                $next = $lines[$i+1]
+                $spaces = $next.Length - $next.TrimStart().Length
+                if ($next.Trim() -and $spaces -le $indent) { break }
+                if (-not $margin -and $next.Trim()) { $margin = $spaces }
+                $block.Add($next.Substring([Math]::Min($margin,$next.Length)))
+                $i++
+            }
+            $token.Block = ($block -join $(if ($text.StartsWith('>')) { ' ' } else { [char]10 }))
+            if (-not $text.EndsWith('-')) { $token.Block += [char]10 }
+        }
+        $tokens.Add($token)
+    }
+    function Read-Block([int]$Indent, [int]$Depth) {
+        if ($Depth -gt 48) { throw 'Too many nested settings.' }
+        $list = $tokens[$state.Position].List
+        $values = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        $items = [Collections.Generic.List[object]]::new()
+        while ($state.Position -lt $tokens.Count) {
+            $token = $tokens[$state.Position]
+            if ($token.Indent -ne $Indent -or $token.List -ne $list) { break }
+            $state.Position++
+            if ($token.ContainsKey('Block')) { $value = $token.Block }
+            elseif ($token.Text) { $value = Read-Value $token.Text $Depth }
+            else {
+                $value = ''
+                if ($state.Position -lt $tokens.Count) {
+                    $next = $tokens[$state.Position]
+                    if ($next.Indent -gt $Indent -or (-not $list -and $next.List -and $next.Indent -eq $Indent)) {
+                        $value = Read-Block $next.Indent ($Depth+1)
+                    }
+                }
+            }
+            if ($list) { $items.Add($value) }
+            elseif ($null -ne $token.Key) { $values.Add($token.Key,$value) }
+            elseif ($values.Count -eq 0 -and $Depth -gt 0) { return ,$value }
+            else { throw 'Invalid setting.' }
+        }
+        if ($list) { return ,$items.ToArray() }
+        return $values
+    }
+    $config = if ($tokens.Count) { Read-Block 0 0 } else { @{} }
+    if ($state.Position -ne $tokens.Count -or $config -isnot [Collections.IDictionary]) { throw 'Invalid Rayfin document.' }
+    $config
+}
+
+function Get-FabricAppRayfinConnectors {
+    param([Parameter(Mandatory)]$Config)
+    $entries = $Config['connectors']
+    if ($null -eq $entries -or $entries -is [string] -and -not $entries) { return }
+    if ($entries -isnot [Collections.IDictionary] -and $entries -isnot [array]) { throw 'Expected a connector mapping or list.' }
+    $byName = $entries -is [Collections.IDictionary]
+    $aliases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $(if ($byName) { $entries.Keys } else { $entries })) {
+        $spec = if ($byName) { $entries[$item] } else { $item }
+        if ($spec -isnot [Collections.IDictionary]) { throw 'Expected connector settings.' }
+        $alias = if ($byName) { [string]$item } else { [string]$spec['name'] }
+        $type = if ($spec['connector']) { $spec['connector'] } else { $spec['type'] }
+        if ([string]::IsNullOrWhiteSpace($alias) -or -not $aliases.Add($alias) -or -not $type -or
+            ($spec['type'] -and $spec['connector'] -and $spec['type'] -cne $spec['connector'])) {
+            throw 'Missing or conflicting connector name or type.'
+        }
+        [pscustomobject]@{ Alias = $alias; Type = $type; Config = $spec['config']; Spec = $spec }
+    }
+}
+
+# Keep independent lists separate. One connector operation occupies one row,
+# regardless of how many redirect URIs or other services the app declares.
+function Get-FabricAppRayfinDetails {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Capture,
+        [Parameter(Mandatory)][string]$BackupPath,
+        [AllowEmptyCollection()][object[]]$Models = @(),
+        [switch]$BackupFailed
+    )
+    $ErrorActionPreference = 'Stop'
+    function New-SettingRow($Section, $Setting, $Value, $Entry = '', $Link = $null) {
+        $text = [string]$Value
+        $field = ($Section + '.' + $Setting) -replace '[-_]', ''
+        # Inventory secret declarations, never credentials. Keep the password
+        # service's enabled flag, which is a feature switch, not a password.
+        if (($field -match 'password|secret|credential|authorization|token|apikey|accesskey|privatekey|connectionstring|signedurl|\.signature$' -and
+            $field -notin @('services.auth.password.enabled','secrets.name')) -or
+            $text -match '(?i)(?:[?&](?:sig|signature|key|code|token|access_token|api[_-]?key)=|://[^/\s]+:[^/\s]+@|(?:password|accountkey|clientsecret)\s*=|-----BEGIN .*PRIVATE KEY-----|^Bearer\s+)') {
+            $text = '[Redacted]'
+        }
+        if ($text.Length -gt 32000) {
+            $partNumber = 0
+            for ($offset = 0; $offset -lt $text.Length; $offset += $length) {
+                $length = [Math]::Min(32000, $text.Length-$offset)
+                if ([char]::IsHighSurrogate($text[$offset+$length-1]) -and $offset+$length -lt $text.Length) { $length-- }
+                $partNumber++
+                New-SettingRow $Section $Setting $text.Substring($offset,$length) ("$Entry part $partNumber".Trim()) $Link
+            }
+            return
+        }
+        [pscustomobject][ordered]@{
+            AppName = $Capture.AppName; WorkspaceName = $Capture.WorkspaceName
+            Section = $Section; Setting = $Setting; Value = $text; Entry = $Entry
+            ConnectionAlias = $Link.Alias; ConnectorType = $Link.Type; ConnectorVersion = $Link.Version
+            AuthType = $Link.AuthType; TargetWorkspaceId = $Link.Workspace; TargetItemId = $Link.Item
+            ModelName = $Link.ModelName; WorkspaceId = $Capture.WorkspaceId; AppId = $Capture.AppId
+        }
+    }
+    function Write-Setting($Section, $Key, $Node, $Entry = '', $Link = $null) {
+        if ($Node -is [Collections.IDictionary]) {
+            if (-not $Node.Count) { New-SettingRow $Section $Key '{}' $Entry $Link }
+            foreach ($name in $Node.Keys) {
+                $child = if ($Key) { "$Key.$name" } else { $name }
+                Write-Setting $Section $child $Node[$name] $Entry $Link
+            }
+        }
+        elseif ($Node -is [array]) {
+            if (-not $Node.Count) { New-SettingRow $Section $Key '[]' $Entry $Link }
+            for ($n = 0; $n -lt $Node.Count; $n++) {
+                $number = if ($Entry) { "$Entry.$($n+1)" } else { $n + 1 }
+                Write-Setting $Section $Key $Node[$n] $number $Link
+            }
+        }
+        else {
+            if (-not $Key) { $Key = 'value' }
+            New-SettingRow $Section $Key $Node $Entry $Link
+        }
+    }
+    if ($BackupFailed) { New-SettingRow 'App' 'rayfin.yml' 'Backup unavailable'; return }
+    try { $config = Read-FabricAppRayfin -BackupPath $BackupPath }
+    catch [IO.FileNotFoundException] { New-SettingRow 'App' 'rayfin.yml' 'File not found'; return }
+    catch { New-SettingRow 'App' 'rayfin.yml' 'Could not read configuration'; return }
+    if (-not $config.Count) { New-SettingRow 'App' 'rayfin.yml' 'Empty file'; return }
+    foreach ($key in $config.Keys) {
+        if ($key -ceq 'connectors') { continue }
+        $value = $config[$key]
+        if ($key -ceq 'services' -and $value -is [Collections.IDictionary] -and $value.Count) {
+            foreach ($service in $value.Keys) { Write-Setting "services.$service" '' $value[$service] }
+        }
+        elseif ($value -is [Collections.IDictionary] -or $value -is [array]) { Write-Setting $key '' $value }
+        else { Write-Setting 'App' $key $value }
+    }
+    if (-not $config.Contains('connectors')) { return }
+    try { $connectors = @(Get-FabricAppRayfinConnectors -Config $config) }
+    catch { New-SettingRow 'connectors' 'Configuration' 'Could not read connectors'; return }
+    if (-not $connectors.Count) { New-SettingRow 'connectors' 'Configuration' 'No connectors'; return }
+    foreach ($connector in $connectors) {
+        $spec = $connector.Spec
+        $target = $spec['config']
+        $link = @{
+            Alias = $connector.Alias; Type = $connector.Type; Version = $spec['version']
+            AuthType = $spec['auth'].type; Workspace = $target.workspaceId; Item = $target.itemId; ModelName = ''
+        }
+        if ($link.Type -ceq 'fabric-semanticmodel' -and $link.Workspace -and $link.Item) {
+            $names = @($Models | Where-Object {
+                $_.AppId -eq $Capture.AppId -and $_.AppWorkspaceId -eq $Capture.WorkspaceId -and
+                $_.ModelWorkspaceId -eq $link.Workspace -and $_.ModelId -eq $link.Item -and $_.ModelName
+            } | Select-Object -ExpandProperty ModelName -Unique)
+            if ($names.Count -eq 1) { $link.ModelName = $names[0] }
+        }
+        if ($spec['operations'] -is [array] -and $spec['operations'].Count) {
+            for ($index = 0; $index -lt $spec['operations'].Count; $index++) {
+                $operation = $spec['operations'][$index]
+                if ($operation -is [Collections.IDictionary]) {
+                    Write-Setting 'connectors' 'operations' $operation ($index+1) $link
+                }
+                else { New-SettingRow 'connectors' 'operations.name' $operation ($index+1) $link }
+            }
+        }
+        elseif ($spec['operations']) { Write-Setting 'connectors' 'operations' $spec['operations'] '' $link }
+        else { New-SettingRow 'connectors' 'name' $link.Alias '' $link }
+        # Extra Rayfin options remain visible without adding workbook columns.
+        foreach ($name in $spec.Keys) {
+            if ($name -cin @('connector','type','version','operations') -or
+                ($name -ceq 'name' -and $spec[$name] -ceq $link.Alias)) { continue }
+            $extra = $spec[$name]
+            if ($name -cin @('config','auth') -and $extra -is [Collections.IDictionary]) {
+                foreach ($sub in $extra.Keys) {
+                    $option = "$name.$sub"
+                    if ($option -cnotin @('config.workspaceId','config.itemId','auth.type')) {
+                        Write-Setting 'connectors' $option $extra[$sub] '' $link
+                    }
+                }
+            }
+            else { Write-Setting 'connectors' $name $extra '' $link }
+        }
+    }
+}
+
 function Get-FabricAppConfiguredModels {
     [CmdletBinding()]
     param(
@@ -2483,84 +2756,11 @@ function Get-FabricAppConfiguredModels {
     )
 
     $ErrorActionPreference = 'Stop'
-    function Read-ConnectorScalar([string]$Value) {
-        $value = $Value.Trim()
-        $quoted = [regex]::Match($value, '^(?<value>"(?:\\.|[^"\\])*")\s*(?:#.*)?$')
-        if ($quoted.Success) { return ($quoted.Groups['value'].Value | ConvertFrom-Json -ErrorAction Stop) }
-        $quoted = [regex]::Match($value, '^''(?<value>(?:''''|[^''])*)''\s*(?:#.*)?$')
-        if ($quoted.Success) { return $quoted.Groups['value'].Value.Replace("''", "'") }
-        $value = ($value -replace '\s+#.*$', '').Trim()
-        if (-not $value -or $value -match '^[&*!|>{}\[\],%@`"''#]|:\s') {
-            throw 'Unsupported connector value. Expected a plain or quoted scalar.'
-        }
-        return $value
+    try {
+        $config = Read-FabricAppRayfin -BackupPath $BackupPath -ConnectorsOnly
+        $connectors = @(Get-FabricAppRayfinConnectors -Config $config)
     }
-
-    $path = Join-Path $BackupPath 'rayfin.yml'
-    $lines = [IO.File]::ReadAllLines($path)
-    $header = -1
-    $headerValue = ''
-    for ($i = 0; $i -lt $lines.Length; $i++) {
-        if ($lines[$i] -cmatch '^(?:connectors|"connectors"|''connectors'')\s*:(?<value>.*)$') {
-            if ($header -ge 0) { throw 'Duplicate connectors sections in the saved app configuration.' }
-            $header = $i
-            $headerValue = ($Matches.value -replace '\s+#.*$', '').Trim()
-        }
-    }
-    if ($header -lt 0) { return @() }
-    if ($headerValue -and $headerValue -ne '{}' -and -not $headerValue.StartsWith('#')) {
-        throw 'Unsupported connectors section. Expected an indented mapping.'
-    }
-    $connectors = [Collections.Generic.List[object]]::new()
-    $aliases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $aliasIndent = -1
-    $current = $null
-    $pairPattern = '^(?<indent> *)(?<key>"(?:\\.|[^"\\])*"|''(?:''''|[^''])*''|[^:#"'']+?)\s*:\s*(?<value>.*)$'
-    for ($i = $header + 1; $i -lt $lines.Length; $i++) {
-        $line = $lines[$i]
-        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
-        if ($line -match '^\S') { break }
-        if ($line -match '^\s*\t' -or $headerValue -eq '{}') { throw 'Unsupported connector indentation or mapping structure.' }
-        $indent = [regex]::Match($line, '^ *').Length
-        $pair = [regex]::Match($line, $pairPattern)
-        if (-not $pair.Success) {
-            if ($current -and $indent -gt $current.PropertyIndent) { continue }
-            throw "Unsupported connector mapping at line $($i + 1)."
-        }
-        $key = Read-ConnectorScalar $pair.Groups['key'].Value
-        $value = $pair.Groups['value'].Value.Trim()
-        if ($key -ceq '<<') { throw 'Connector merges and anchors are not supported by the local connection reader.' }
-        if ($aliasIndent -lt 0) { $aliasIndent = $indent }
-        if ($indent -eq $aliasIndent) {
-            if (($value -and -not $value.StartsWith('#')) -or -not $aliases.Add($key)) {
-                throw "Unsupported or duplicate connector '$key'. Expected an indented mapping."
-            }
-            $current = @{ Alias = $key; Type = ''; Config = @{}; PropertyIndent = -1; ConfigIndent = -1; ActiveProperty = ''; Seen = @{} }
-            $connectors.Add($current)
-            continue
-        }
-        if ($indent -lt $aliasIndent -or -not $current) { throw 'Unsupported connector indentation.' }
-        if ($current.PropertyIndent -ge 0 -and $indent -lt $current.PropertyIndent) { throw 'Unsupported connector property indentation.' }
-        if ($current.PropertyIndent -lt 0) { $current.PropertyIndent = $indent }
-        if ($indent -eq $current.PropertyIndent) {
-            $current.ActiveProperty = $key
-            if ($key -cin @('connector', 'config')) {
-                if ($current.Seen.ContainsKey($key)) { throw "Duplicate '$key' in connector '$($current.Alias)'." }
-                $current.Seen[$key] = $true
-            }
-            if ($key -ceq 'connector') { $current.Type = Read-ConnectorScalar $value }
-            elseif ($key -ceq 'config' -and $value -and $value -ne '{}' -and -not $value.StartsWith('#')) {
-                throw "Unsupported config for connector '$($current.Alias)'. Expected an indented mapping."
-            }
-        }
-        elseif ($indent -gt $current.PropertyIndent -and $current.ActiveProperty -ceq 'config') {
-            if ($current.ConfigIndent -lt 0) { $current.ConfigIndent = $indent }
-            if ($indent -eq $current.ConfigIndent -and $key -cin @('itemId', 'workspaceId')) {
-                if ($current.Config.ContainsKey($key)) { throw "Duplicate '$key' in connector '$($current.Alias)'." }
-                $current.Config[$key] = Read-ConnectorScalar $value
-            }
-        }
-    }
+    catch { throw 'Cannot read the saved Rayfin configuration. Check its syntax and connector names.' }
     foreach ($connector in $connectors) {
         if (-not $connector.Type) { throw "Connector '$($connector.Alias)' has no explicit connector type." }
         if ($null -ne $ConnectorAliases) { [void]$ConnectorAliases.Add($connector.Alias) }
@@ -3163,6 +3363,16 @@ function Get-FabricAppDaxCapture {
     $capture.SkippedAssets = $failedAssets
     if ($Extract) { $capture.SkippedAssets += [int]$Extract['unvisitedAssets'] }
     if ($BackendExtract) { $capture.SkippedAssets += [int]$BackendExtract['unvisitedAssets'] }
+    # The YAML is independent of frontend availability and DAX extraction.
+    try { $settings = @(Get-FabricAppRayfinDetails -Capture $capture -BackupPath $BackupPath -Models $models -BackupFailed:$BackupFailed) }
+    catch {
+        # A configuration problem must not suppress successfully captured queries.
+        $settings = @([pscustomobject]@{
+            AppId = $capture.AppId; AppName = $capture.AppName; WorkspaceId = $capture.WorkspaceId; WorkspaceName = $capture.WorkspaceName
+            Section = 'App'; Setting = 'rayfin.yml'; Value = 'Could not read configuration'
+        })
+    }
+    $capture | Add-Member -NotePropertyName RayfinDetails -NotePropertyValue $settings
     [PSCustomObject]@{ Queries = $queryRows; Models = $models; Capture = $capture; Error = $captureError }
 }
 
@@ -3298,81 +3508,44 @@ function ConvertTo-FabricAppQueryRows {
     }
 }
 
-# Render explanations only at the workbook boundary. Internal match state drives the
-# parser, color coding and counters, never a comparison against display prose.
+# Decide placement and wording together. A match describes the object, not whether
+# a conditional query was executed. Diagnostic state stays on the internal edges.
 function Get-FabricAppDependencyText {
     param([Parameter(Mandatory)]$Row)
-    $evidence = switch ($Row.EvidenceLevel) {
-        'Schema matched' {
-            switch ($Row.UsageEvidence) {
-                'Visual binding' { 'The visual names this model object directly.' }
-                'Visual filter' { 'A visual filter references this model object.' }
-                'Visual expression' { 'A visual calculation uses this model object.' }
-                default { 'This query directly references the model object.' }
-            }
-        }
-        'Inferred' { 'Identified from app source. Model unavailable for verification.' }
-        'Review' {
-            if ($Row.SearchTypeRole -eq 'Alternative') { 'Other possible type for the same reference. Count it once.' }
-            elseif ($Row.UsageEvidence -eq 'Candidate route') { 'Check which model the app selects for this query.' }
-            elseif ($Row.UsageEvidence -eq 'Blocked visual') { 'The visual names this object but is blocked.' }
-            elseif ($Row.UsageEvidence -eq 'Catalog candidate') { 'The app lists this field as a choice. Selection is unknown.' }
-            elseif ($Row.UsageEvidence -eq 'Fragment or configuration') { 'Found in a query fragment or setting. Actual use is uncertain.' }
-            elseif ($Row.UsageEvidence -eq 'Builder') { 'Query construction code mentions this object. Use is uncertain.' }
-            elseif ($Row.UsageEvidence -eq 'Composed expression') { 'Found in a query assembled from parts. Check the final expression.' }
-            elseif ($Row.UsageEvidence -eq 'Scoped query' -or $Row.ScopeNote -like '*define this name locally*') { 'Code added at runtime could define a temporary name here.' }
-            elseif ($Row.ScopeNote -like '*conditional field*') { 'The field may change depending on the selected option.' }
-            elseif ($Row.ModelMappingEvidence -eq 'ObjectMatch') { 'The model was inferred from matching names. Check the connection.' }
-            else { 'Possible app reference. Check the query and its context.' }
-        }
-        'Unresolved' { 'Could not identify a specific model object.' }
-        default { [string]$Row.EvidenceLevel }
-    }
+
+    $unmapped = if ([string]::IsNullOrWhiteSpace($Row.ModelWorkspaceId) -or
+        [string]::IsNullOrWhiteSpace($Row.ModelId) -or
+        $Row.ReasonCode -in @('NoModelMapping','ModelNotConfigured','OtherModelBranch')) { 'Model unclear' }
+    elseif ($Row.ReasonCode -eq 'RuntimeIdentifier') { 'Name set at runtime' }
+    elseif ($Row.ReasonCode -in @('ParseError','UnexpandedTemplate','FragmentContext','InvalidReference') -or
+        [string]::IsNullOrWhiteSpace($Row.DependsOn)) { 'Incomplete query' }
+    elseif ($Row.ReasonCode -eq 'AmbiguousReference' -or $Row.OwnerEvidence -like 'Conflicting*') { 'Multiple matches' }
+    elseif ($Row.Resolution -notin @('Resolved','Inferred') -and $Row.ReasonCode -ne 'MissingModelMetadata') { 'Not found in model' }
+    elseif ([string]::IsNullOrWhiteSpace($Row.DependsOnTable)) { 'Table unclear' }
+    elseif ($Row.DependsOnType -notin @('Table','Column','Measure') -or $Row.Resolution -notin @('Resolved','Inferred')) { 'Type unclear' }
+
+    if ($unmapped) { return [pscustomobject]@{ Mapped = $false; Resolution = $unmapped } }
+
     $resolution = if ($Row.Resolution -eq 'Resolved') {
-        if ($Row.TypeBasis -eq 'Model metadata via app mapping') { 'Matched in the model through the app name mapping.' }
-        elseif ($Row.TypeBasis -eq 'Model metadata after spacing cleanup') { 'Matched in the model after normalizing spaces in the name.' }
-        else { 'Exact match found in the model.' }
+        if ($Row.TypeBasis -eq 'Model metadata after spacing cleanup') { 'Model match after spacing cleanup' }
+        elseif ($Row.TypeBasis -eq 'Model metadata via app mapping') { 'Model match using app name mapping' }
+        else { 'Exact match in model' }
     }
-    elseif ($Row.Resolution -eq 'Inferred') {
-        $tableFrom = if ($Row.OwnerQueryId) { $Row.OwnerEvidence } else { 'this query' }
-        $typeFrom = if ($Row.TypeQueryId) { $Row.TypeSource } else { 'this query' }
-        if ($Row.DependsOnType -eq 'Table') { 'This query references the table directly.' }
-        elseif (-not $Row.DependsOnTable) {
-            if ($Row.OwnerEvidence -like 'Conflicting*') { 'Other queries disagree. No table assigned.' }
-            elseif ($Row.DependsOnType -eq 'Unknown') { 'The query names the field but neither the table nor the type is known.' }
-            elseif ($Row.PossibleTypes -eq 'Column | Measure') {
-                'This query suggests a ' + $Row.DependsOnType.ToLowerInvariant() + '. No supporting table reference found.'
-            }
-            else { 'Type determined from this query. No supporting table reference found.' }
-        }
-        elseif ($Row.SearchTypeRole -eq 'Alternative') {
-            "Table from $tableFrom. Type uncertain. This is the other possible type."
-        }
-        elseif ($Row.SearchTypeRole -eq 'Preferred') {
-            "Table from $tableFrom. Type uncertain. Both Column and Measure are listed."
-        }
-        elseif ($Row.PossibleTypes -eq 'Column | Measure') { "Table from $tableFrom. Could be a column or measure." }
-        elseif ($tableFrom -eq $typeFrom) { "Table and type determined from $tableFrom." }
-        else { "Table from $tableFrom. Type determined from $typeFrom." }
-    }
+    elseif ($Row.SearchTypeRole -in @('Preferred','Alternative')) { 'Type unclear. Listed as both Column and Measure' }
+    elseif ($Row.PossibleTypes -eq 'Column | Measure') { 'Type unclear. Could be Column or Measure' }
     else {
-        switch ($Row.ReasonCode) {
-            'TableMissing' { 'Table name not found in the selected model.' }
-            'FieldMissing' { 'The table exists, but the field was not found in it.' }
-            'UnqualifiedNotFound' { 'No matching model object found. The name may be local to the query.' }
-            'RuntimeIdentifier' { 'The app chooses the table or field name at runtime.' }
-            'UnexpandedTemplate' { 'Part of the query is built at runtime. The name could be temporary.' }
-            'AmbiguousReference' { 'More than one model object matches this name.' }
-            'FragmentContext' { 'The surrounding query is missing. The name could be temporary.' }
-            'NoModelMapping' { 'The query could not be linked to a model.' }
-            'ModelNotConfigured' { 'The model was not found among the app connections.' }
-            'MissingModelMetadata' { 'The model is unavailable and the query alone is insufficient.' }
-            'ParseError' { 'The saved query could not be read completely.' }
-            'OtherModelBranch' { 'The reference may belong to another model selected at runtime.' }
-            default { 'No reliable match. See Detail and the original query.' }
-        }
+        # Only the missing part is attributed to another query. Both lookups are
+        # restricted to the same model and workspace before we get here.
+        $tableFrom = if ($Row.OwnerQueryId -and $Row.OwnerQueryId -ne $Row.QueryId) { $Row.OwnerEvidence -replace '^a query in ', '' }
+        $typeFrom = if ($Row.TypeQueryId -and $Row.TypeQueryId -ne $Row.QueryId) { $Row.TypeSource -replace '^a query in ', '' }
+        if ($tableFrom -and $tableFrom -eq $typeFrom) { "Table and type from $tableFrom" }
+        elseif ($tableFrom -and $typeFrom) { "Table from $tableFrom. Type from $typeFrom" }
+        elseif ($tableFrom -and $Row.TypeBasis -eq 'Model metadata via inferred table') { "Table from $tableFrom, matched in model" }
+        elseif ($tableFrom) { "Table from $tableFrom" }
+        elseif ($typeFrom) { "Type from $typeFrom" }
+        else { 'Inferred from this query' }
     }
-    [pscustomobject]@{ EvidenceLevel = $evidence; Resolution = $resolution }
+    [pscustomobject]@{ Mapped = $true; Resolution = $resolution }
 }
 
 function Export-FabricAppQueryWorkbook {
@@ -3432,7 +3605,40 @@ function Export-FabricAppQueryWorkbook {
             }
         )
         if ($IncludeDependencies) {
+            $mappedHeaders = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'ConnectionAlias',
+                'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'Resolution')
+            $unmappedHeaders = [Collections.Generic.List[string]]::new()
+            foreach ($header in @('ObjectName', 'DependsOnTable', 'DependsOnType', 'AppName', 'ModelName', 'Resolution', 'QueryText',
+                'QueryId', 'ConnectionAlias', 'WorkspaceName', 'ModelWorkspaceName', 'WorkspaceId', 'AppId', 'ModelWorkspaceId', 'ModelId')) {
+                $unmappedHeaders.Add($header)
+            }
+            $byQueryId = @{}
+            foreach ($query in $Queries) {
+                if ($query.QueryId) { $byQueryId[$query.QueryId] = $query }
+            }
+            $mapped = [Collections.Generic.List[object]]::new()
+            $unmapped = [Collections.Generic.List[object]]::new()
+            foreach ($edge in $Dependencies) {
+                $explanation = Get-FabricAppDependencyText $edge
+                if ($explanation.Mapped) {
+                    $mapped.Add([pscustomobject]@{ Edge = $edge; Resolution = $explanation.Resolution })
+                }
+                else {
+                    # ObjectName on a raw edge is the parent query symbol. Show the
+                    # actual unplaced name instead, alongside the source DAX.
+                    $source = $byQueryId[[string]$edge.QueryId]
+                    $unmapped.Add([pscustomobject]@{ Edge = $edge; Resolution = $explanation.Resolution; Query = $source })
+                    # A long query is captured in numbered pieces to fit Excel cells.
+                    $part = 2
+                    while ($source -and $source.PSObject.Properties["QueryText$part"]) {
+                        if (-not $unmappedHeaders.Contains("QueryText$part")) { $unmappedHeaders.Add("QueryText$part") }
+                        $part++
+                    }
+                }
+            }
             $definitions = @(
+                @{ Name = 'QueryDependencies'; Rows = $mapped; Headers = $mappedHeaders; DependencySheet = $true },
+                @{ Name = 'UnmappedObjects'; Rows = $unmapped; Headers = $unmappedHeaders; DependencySheet = $true },
                 @{
                     Name = 'FabricAppQueries'
                     Rows = $Queries
@@ -3440,16 +3646,13 @@ function Export-FabricAppQueryWorkbook {
                 }
             ) + $definitions + @(
                 @{
-                    Name = 'QueryDependencies'
-                    Rows = $Dependencies
-                    Headers = @('QueryId', 'WorkspaceId', 'WorkspaceName', 'AppId', 'AppName', 'QuerySymbol', 'ConnectionAlias', 'ModelWorkspaceId', 'ModelWorkspaceName', 'ModelId', 'ModelName', 'ObjectName', 'ObjectType', 'DependsOn', 'DependsOnType', 'DependsOnTable', 'DependencyKind', 'DependencyDepth', 'EvidenceLevel', 'Resolution', 'PossibleTypes', 'UsageEvidence', 'ScopeNote', 'ReasonCode', 'Detail', 'ExistsInOtherModels', 'TypeBasis', 'InferenceGroupId', 'ReferenceId', 'SourceEvidence', 'UsageRole', 'ResultLabels', 'ResultLabelMeaning', 'RowContextTable', 'ModelMappingEvidence', 'CandidateModelCount', 'SourceOffset', 'BindingLabel', 'TableRole', 'OwnerEvidence', 'OwnerQueryId', 'OwnerAppName', 'TypeSource', 'TypeQueryId', 'TypeAppName', 'SearchTypeRole', 'RouteCondition', 'DisplayLabels', 'SyntaxBasis', 'BindingReport', 'BindingPage', 'BindingVisualId', 'BindingRole')
-                },
-                @{
-                    Name = 'QueryDependencyStatus'
-                    Rows = $DependencyStatus
-                    Headers = @('QueryId', 'AppId', 'AppName', 'QuerySymbol', 'ModelId', 'Status', 'DirectObjectCount', 'UnresolvedCount', 'IncompleteCount', 'SchemaMatchedRows', 'InferredRows', 'ReviewRows', 'UnresolvedRows', 'ModelSelection', 'FittingModels', 'Coverage')
+                    Name = 'RayfinDetails'
+                    Rows = @(foreach ($app in $Captures) { if ($app.RayfinDetails) { $app.RayfinDetails } })
+                    Headers = @('AppName', 'WorkspaceName', 'Section', 'Setting', 'Value', 'Entry', 'ConnectionAlias', 'ConnectorType',
+                        'ConnectorVersion', 'AuthType', 'TargetWorkspaceId', 'TargetItemId', 'ModelName', 'WorkspaceId', 'AppId')
                 }
             )
+            Write-FabricAppLog INFO "Fabric App dependencies: $($mapped.Count) mapped rows and $($unmapped.Count) unmapped rows."
         }
         foreach ($definition in $definitions) {
             if ($definition.Rows.Count -gt 1048575) { throw 'App query export exceeds the Excel row limit.' }
@@ -3458,54 +3661,62 @@ function Export-FabricAppQueryWorkbook {
             $sheet = $package.Workbook.Worksheets.Add($definition.Name)
             $headers = [System.Collections.Generic.List[string]]::new()
             foreach ($header in $definition.Headers) { $headers.Add($header) }
-            # PowerShell property names are case-insensitive, as are Excel imports.
-            $knownHeaders = [Collections.Generic.HashSet[string]]::new($headers, [StringComparer]::OrdinalIgnoreCase)
-            foreach ($record in $definition.Rows) {
-                foreach ($property in $record.PSObject.Properties.Name) {
-                    if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'TemplateColumnAliases', 'TemplateResultLabels', 'ComposedRows')) { continue }
-                    if ($knownHeaders.Add($property)) { $headers.Add($property) }
+            # Dependency sheets have fixed columns. Never append parser properties.
+            if (-not $definition.DependencySheet -and $definition.Name -ne 'RayfinDetails') {
+                $knownHeaders = [Collections.Generic.HashSet[string]]::new($headers, [StringComparer]::OrdinalIgnoreCase)
+                foreach ($record in $definition.Rows) {
+                    foreach ($property in $record.PSObject.Properties.Name) {
+                        if ($property -in @('TemplateExpressions', 'TemplateValueExpressions', 'TemplateConstants', 'TemplateFieldCatalog', 'TemplateColumnAliases', 'TemplateResultLabels', 'ComposedRows')) { continue }
+                        if ($knownHeaders.Add($property)) { $headers.Add($property) }
+                    }
                 }
             }
             if ($headers.Count -gt 16384) { throw 'App query export exceeds the Excel column limit.' }
             for ($column = 0; $column -lt $headers.Count; $column++) {
                 $sheet.Cells[1, ($column + 1)].Value = $headers[$column]
-                $sheet.Column($column + 1).Width = if ($headers[$column] -like 'QueryText*') { 85 } elseif ($headers[$column] -in @('Resolution','QueryOnlyNames')) { 60 } elseif ($headers[$column] -in @('EvidenceLevel','ScopeNote','Detail','Coverage','DisplayLabels','OwnerEvidence','TypeSource','ResultLabelMeaning')) { 46 } else { 25 }
+                $sheet.Column($column + 1).Width = if ($definition.Name -eq 'RayfinDetails') {
+                    switch ($headers[$column]) {
+                        'Value' { 75 }
+                        'Entry' { 9 }
+                        'ConnectorVersion' { 18 }
+                        'AuthType' { 16 }
+                        'Section' { 25 }
+                        default { 38 }
+                    }
+                }
+                    elseif ($headers[$column] -like 'QueryText*') { 85 }
+                    elseif ($headers[$column] -in @('Resolution','QueryOnlyNames')) { 48 }
+                    elseif ($headers[$column] -in @('DependsOn','DependsOnTable','ObjectName')) { 35 }
+                    else { 25 }
             }
-            $evidenceColumn = $headers.IndexOf('EvidenceLevel') + 1
-            $resolutionColumn = $headers.IndexOf('Resolution') + 1
-            $resultMeaningColumn = $headers.IndexOf('ResultLabelMeaning') + 1
-            $evidenceColors = @{ 'Schema matched' = 'D9F0E6'; 'Inferred' = 'DAEBFF'; 'Review' = 'FFF1C2'; 'Unresolved' = 'FCE0DC' }
             $rowNumber = 2
-            foreach ($record in $definition.Rows) {
-                if ($evidenceColumn -gt 0) { $explanation = Get-FabricAppDependencyText $record }
+            foreach ($entry in $definition.Rows) {
+                $record = if ($definition.DependencySheet) { $entry.Edge } else { $entry }
                 for ($column = 0; $column -lt $headers.Count; $column++) {
-                    $value = $record.($headers[$column])
-                    if ($column + 1 -eq $evidenceColumn) { $value = $explanation.EvidenceLevel }
-                    elseif ($column + 1 -eq $resolutionColumn) { $value = $explanation.Resolution }
-                    elseif ($column + 1 -eq $resultMeaningColumn -and $record.ResultLabels) {
-                        $value = 'Temporary output names for this query. These labels do not identify additional model objects.'
+                    $header = $headers[$column]
+                    $value = $record.$header
+                    if ($definition.DependencySheet) {
+                        if ($header -eq 'Resolution') { $value = $entry.Resolution }
+                        elseif ($header -eq 'ObjectName') { $value = $record.DependsOn }
+                        elseif ($header -like 'QueryText*') { $value = $entry.Query.$header }
                     }
                     if ($value -is [string] -and $value.Length -gt 32767) {
-                        throw "Value in $($headers[$column]) exceeds Excel's cell limit."
+                        throw "Value in $header exceeds Excel's cell limit."
                     }
                     $sheet.Cells[$rowNumber, ($column + 1)].Value = $value
                 }
-                if ($evidenceColumn -gt 0 -and $evidenceColors[[string]$record.EvidenceLevel]) {
-                    $fill = $sheet.Cells[$rowNumber, $evidenceColumn].Style.Fill
-                    $fill.PatternType = [OfficeOpenXml.Style.ExcelFillStyle]::Solid
-                    $fill.BackgroundColor.SetColor([Drawing.ColorTranslator]::FromHtml('#' + $evidenceColors[$record.EvidenceLevel]))
-                }
-                $sheet.Row($rowNumber).Height = 60
+                $sheet.Row($rowNumber).Height = if ($definition.Name -in @('QueryDependencies','RayfinDetails')) { 33 } else { 60 }
                 $rowNumber++
             }
             $sheet.Cells[1, 1, 1, $headers.Count].Style.Font.Bold = $true
             $sheet.Cells[1, 1, [Math]::Max(1, $rowNumber - 1), $headers.Count].AutoFilter = $true
             $sheet.Cells.Style.WrapText = $true
-            $sheet.View.FreezePanes(2, 1)
+            if ($definition.Name -eq 'RayfinDetails') { $sheet.View.FreezePanes(2, 2) }
+            else { $sheet.View.FreezePanes(2, 1) }
         }
-        $legacySheets = @('AppQueries', 'AppQueryCaptures')
+        $legacySheets = @('AppQueries', 'AppQueryCaptures', 'QueryDependencyStatus')
         if (-not $IncludeDependencies) {
-            $legacySheets += @('FabricAppQueries', 'QueryDependencies', 'QueryDependencyStatus')
+            $legacySheets += @('FabricAppQueries', 'QueryDependencies', 'UnmappedObjects', 'RayfinDetails')
         }
         foreach ($legacySheet in $legacySheets) {
             if ($package.Workbook.Worksheets[$legacySheet]) { $package.Workbook.Worksheets.Delete($legacySheet) }
@@ -3910,7 +4121,11 @@ function Get-FabricAppDaxReferences {
             $references.Add([PSCustomObject]@{
                 Kind = $(if ($token.Kind -eq 'table' -or $requiredTable) { 'Table' } else { 'PossibleTable' })
                 Table = $token.Value; Name = ''; ContextTable = ''; Alias = $false; Ordering = $ordering; GeneratedValue = $false
-                Dynamic = ($TemplateExpressions.Count -gt 0 -and $token.Value.Contains($dynamicMarker)) -or $token.Value -cmatch '\{\{[^{}]+\}\}'
+                # In TREATAS({{parameter}}, ...), the lexer separates the braces
+                # from the word. The parameter is not the name of a missing table.
+                Dynamic = ($TemplateExpressions.Count -gt 0 -and $token.Value.Contains($dynamicMarker)) -or $token.Value -cmatch '\{\{[^{}]+\}\}' -or
+                    ($token.Kind -eq 'word' -and $previous.Value -eq '{' -and $next.Value -eq '}' -and
+                        $index -ge 2 -and $index + 2 -lt $tokens.Count -and $tokens[$index-2].Value -eq '{' -and $tokens[$index+2].Value -eq '}')
                 LocalPossible = $hasOpaqueFragment -and $token.Kind -eq 'word'
             })
         }
@@ -4966,6 +5181,62 @@ function Get-FabricAppQueryDependencies {
         if ($Source.AppId -eq $Target.AppId -and $Source.WorkspaceId -eq $Target.WorkspaceId) { return 'another query in this app' }
         'a query in another app using the same model'
     }
+    # A placeholder in the table position can leave the column name intact.
+    # Require one column in the selected model, a matching table in this query,
+    # and independent evidence from another query. Never infer a dynamic name.
+    $runtimeTables = @{}
+    $runtimeFields = [Collections.Generic.List[object]]::new()
+    foreach ($edge in $edges) {
+        if ($edge.ReasonCode -ne 'RuntimeIdentifier' -or $edge.DependsOnTable -ne '{runtime}' -or
+            $edge.CandidateModelCount -ne 1 -or $edge.ModelMappingEvidence -notin @('ConnectionAlias','SingleConfiguredModel') -or
+            [string]::IsNullOrWhiteSpace($edge.DependsOn) -or $edge.DependsOn -match '\{runtime\}|\$\{|\{\{|^__.*__$') { continue }
+        $schema = $models[(Get-QueryModelKey $edge)]
+        if (-not $schema -or $schema.Names[(Get-NameKey 'Column' $edge.DependsOn)].Count -ne 1 -or
+            $schema.Names.ContainsKey((Get-NameKey 'Measure' $edge.DependsOn))) { continue }
+        $runtimeFields.Add($edge)
+        $runtimeTables[$edge.QueryId] = @{}
+    }
+    if ($runtimeFields.Count) {
+        $verifiedColumns = @{}
+        $runtimeStatus = @{}
+        foreach ($s in $statuses) { $runtimeStatus[$s.QueryId] = $s }
+        foreach ($matched in $edges) {
+            if ($matched.Resolution -ne 'Resolved' -or $matched.CandidateModelCount -ne 1) { continue }
+            if ($runtimeTables.ContainsKey($matched.QueryId)) {
+                $runtimeTables[$matched.QueryId][$matched.DependsOnTable] = $true
+            }
+            if ($matched.DependsOnType -eq 'Column' -and $matched.TypeBasis -eq 'Model metadata' -and
+                $matched.ModelMappingEvidence -in @('ConnectionAlias','SingleConfiguredModel')) {
+                Add-FieldEvidence $verifiedColumns (Get-OwnerKey $matched) $matched
+            }
+        }
+        foreach ($edge in $runtimeFields) {
+            $owner = Get-FieldProof $verifiedColumns[(Get-OwnerKey $edge)] $edge
+            if (-not $owner -or $owner.QueryId -eq $edge.QueryId) { continue }
+            $tablesHere = $runtimeTables[$edge.QueryId]
+            if ($edge.RowContextTable) {
+                if ($owner.DependsOnTable -ne $edge.RowContextTable) { continue }
+            }
+            elseif ($tablesHere.Count -ne 1 -or -not $tablesHere.ContainsKey($owner.DependsOnTable)) { continue }
+            $edge.DependsOnTable = $owner.DependsOnTable
+            $edge.DependsOn = $owner.DependsOn
+            $edge.DependsOnType = 'Column'
+            $edge.PossibleTypes = 'Column'
+            $edge.TableRole = 'Inferred owner'
+            $edge.OwnerEvidence = Get-ProofLocation $owner $edge
+            $edge.OwnerQueryId = $owner.QueryId
+            $edge.OwnerAppName = $owner.AppName
+            $edge.TypeBasis = 'Model metadata via inferred table'
+            $edge.Resolution = 'Inferred'
+            $edge.ReasonCode = 'InferredRuntimeTable'
+            $edge.UsageEvidence = 'Runtime table'
+            $edge.EvidenceLevel = 'Review'
+            $edge.Detail = "Table from $($edge.OwnerEvidence). The model contains one matching column."
+            $edge.ScopeNote = 'The table is selected at runtime.'
+            $runtimeStatus[$edge.QueryId].UnresolvedRows--
+            $runtimeStatus[$edge.QueryId].ReviewRows++
+        }
+    }
     foreach ($edge in $edges) {
         if ($edge.Resolution -ne 'Inferred' -or $edge.ReasonCode -ne 'MissingModelMetadata' -or
             -not $edge.ModelWorkspaceId -or -not $edge.ModelId -or -not $edge.QueryId -or
@@ -5038,6 +5309,7 @@ function Get-FabricAppQueryDependencies {
         foreach ($edge in $edges) {
             $searchRows.Add($edge)
             if ($edge.Resolution -ne 'Inferred' -or $edge.PossibleTypes -ne 'Column | Measure' -or
+                -not $edge.ModelWorkspaceId -or -not $edge.ModelId -or
                 [string]::IsNullOrWhiteSpace($edge.DependsOnTable) -or [string]::IsNullOrWhiteSpace($edge.DependsOn) -or
                 $edge.DependsOnType -notin @('Column','Measure') -or $edge.DependsOnTable -match '\{runtime\}|\$\{|^__.*__$') { continue }
             $edge.SearchTypeRole = 'Preferred'
@@ -5084,7 +5356,7 @@ function Export-FabricAppQueryDependencyDetail {
     }
     $incomplete = @($result.Status | Where-Object { $_.Status -ne 'ResolvedStaticReferences' })
     if ($incomplete.Count) {
-        Write-FabricAppLog WARN "$($incomplete.Count) app query row(s) have partial or unresolved dependencies. Review QueryDependencyStatus and unresolved QueryDependencies rows in $path."
+        Write-FabricAppLog WARN "$($incomplete.Count) app query row(s) have partial or unresolved dependencies. See UnmappedObjects for unmatched names and FabricAppQueries for query text in $path."
     }
     if ($Queries.Count -gt 0) {
         Write-FabricAppLog INFO "Exported $($result.Dependencies.Count) app query dependency edges to $path."

@@ -2645,7 +2645,7 @@ function Get-FabricAppRayfinDetails {
         # Inventory secret declarations, never credentials. Keep the password
         # service's enabled flag, which is a feature switch, not a password.
         if (($field -match 'password|secret|credential|authorization|token|apikey|accesskey|privatekey|connectionstring|signedurl|\.signature$' -and
-            $field -notin @('services.auth.password.enabled','secrets.name')) -or
+            $field -notin @('auth.password.enabled','services.auth.password.enabled','secrets.name')) -or
             $text -match '(?i)(?:[?&](?:sig|signature|key|code|token|access_token|api[_-]?key)=|://[^/\s]+:[^/\s]+@|(?:password|accountkey|clientsecret)\s*=|-----BEGIN .*PRIVATE KEY-----|^Bearer\s+)') {
             $text = '[Redacted]'
         }
@@ -2684,6 +2684,11 @@ function Get-FabricAppRayfinDetails {
         }
         else {
             if (-not $Key) { $Key = 'value' }
+            if ($Section -ceq 'staticHosting' -and $Key -ceq 'anonymousAccess') {
+                $Key = 'assetAccess'
+                if ([string]$Node -ieq 'false') { $Node = 'protected' }
+                elseif ([string]$Node -ieq 'true') { $Node = 'public' }
+            }
             New-SettingRow $Section $Key $Node $Entry $Link
         }
     }
@@ -2696,7 +2701,15 @@ function Get-FabricAppRayfinDetails {
         if ($key -ceq 'connectors') { continue }
         $value = $config[$key]
         if ($key -ceq 'services' -and $value -is [Collections.IDictionary] -and $value.Count) {
-            foreach ($service in $value.Keys) { Write-Setting "services.$service" '' $value[$service] }
+            foreach ($service in $value.Keys) {
+                $serviceNode = $value[$service]
+                Write-Setting $service '' $serviceNode
+                if ($service -ceq 'staticHosting' -and $serviceNode -is [Collections.IDictionary] -and
+                    ([string]$serviceNode['enabled'] -ieq 'true') -and
+                    -not $serviceNode.Contains('assetAccess') -and -not $serviceNode.Contains('anonymousAccess')) {
+                    New-SettingRow 'staticHosting' 'assetAccess' 'not set'
+                }
+            }
         }
         elseif ($value -is [Collections.IDictionary] -or $value -is [array]) { Write-Setting $key '' $value }
         else { Write-Setting 'App' $key $value }
